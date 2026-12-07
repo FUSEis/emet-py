@@ -1,0 +1,296 @@
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+
+from emet_sdk import Redaction
+from emet_sdk._envelope import build_envelope
+from emet_sdk._masking import from_environment
+from tests.fixtures import load_turn, read
+from tests.test_envelope import op, span, turn_of
+
+KEY = "k" * 32
+TERMS = {"acme": ["Acme", "Acme Corp", "ACME"], "globex": ["Globex", "Globex Inc"]}
+
+
+def masked(text: str, **rules: Any) -> str:
+    return Redaction(key=KEY, **rules).text(text, {})
+
+
+# Terms
+
+
+def test_each_client_gets_its_own_stable_placeholder() -> None:
+    redaction = Redaction(terms=TERMS, key=KEY)
+    acme, globex = redaction.placeholder("acme"), redaction.placeholder("globex")
+    assert acme and globex and acme != globex
+    assert acme.startswith("Client_")
+    # Same key, new process: the same placeholder, so turns of one conversation agree
+    assert Redaction(terms=TERMS, key=KEY).placeholder("Acme") == acme
+    assert Redaction(terms=TERMS, key="x" * 32).placeholder("Acme") != acme
+
+
+def test_aliases_map_to_their_clients_placeholder() -> None:
+    redaction = Redaction(terms=TERMS, key=KEY)
+    acme = redaction.placeholder("acme")
+    counts: dict[str, int] = {}
+    text = redaction.text("Acme Corp and ACME and acme's  team and Acme   Corp", counts)
+    assert text == f"{acme} and {acme} and {acme}'s  team and {acme}"
+    assert counts == {"term": 4}
+
+
+def test_a_client_swap_stays_visible() -> None:
+    redaction = Redaction(terms=TERMS, key=KEY)
+    acme, globex = redaction.placeholder("acme"), redaction.placeholder("globex")
+    evidence = redaction.text("Acme CTR 2.1%, Globex CTR 3.4%", {})
+    claim = redaction.text("Globex's CTR was 2.1%", {})
+    assert evidence == f"{acme} CTR 2.1%, {globex} CTR 3.4%"
+    assert claim == f"{globex}'s CTR was 2.1%"
+
+
+def test_a_name_inside_an_id_host_or_path_is_replaced_whole() -> None:
+    redaction = Redaction(terms=TERMS, key=KEY)
+    acme = redaction.placeholder("acme")
+    text = redaction.text("see acme-prod-01, https://acme.com/report and ops@acme.example. Acme.", {})
+    assert "acme" not in text.lower()
+    assert text == f"see {acme}, {acme} and {acme}. {acme}."
+
+
+def test_a_name_inside_a_longer_word_is_left_alone() -> None:
+    assert masked("Acmeco and Globexian", terms=TERMS) == "Acmeco and Globexian"
+
+
+def test_numbers_dates_and_metric_names_are_never_touched_by_terms() -> None:
+    redaction = Redaction(terms=TERMS, key=KEY)
+    text = redaction.text("Acme spend 48210.55 USD on 2026-11-03, CTR 2.1%", {})
+    assert text.endswith(" spend 48210.55 USD on 2026-11-03, CTR 2.1%")
+
+
+def test_reveal_puts_the_display_names_back() -> None:
+    redaction = Redaction(terms=TERMS, key=KEY)
+    sent = redaction.text("Acme's CTR increased by 14% last month", {})
+    assert redaction.reveal(f"Verified: {sent}") == "Verified: Acme's CTR increased by 14% last month"
+    assert set(redaction.placeholder_names.values()) == {"Acme", "Globex"}
+
+
+@pytest.mark.parametrize(
+    ("rules", "message"),
+    [
+        ({"terms": TERMS, "key": None}, "terms needs a key"),
+        ({"terms": TERMS, "key": "short"}, "terms needs a key"),
+        ({"terms": {"a": ["Shared"], "b": ["shared"]}, "key": KEY}, "belongs to both"),
+        ({"hide": ["everything"]}, "Unknown hide"),
+        ({"pii": ["ssn"]}, "Unknown pii"),
+        ({"patterns": {"bad": "("}}, "does not compile"),
+    ],
+)
+def test_a_bad_rule_raises_at_startup(rules: dict[str, Any], message: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("EMET_REDACTION_KEY", raising=False)
+    with pytest.raises(ValueError, match=message):
+        Redaction(**rules)
+
+
+def test_the_key_can_come_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EMET_REDACTION_KEY", KEY)
+    assert Redaction(terms=TERMS).placeholder("acme") == Redaction(terms=TERMS, key=KEY).placeholder("acme")
+
+
+# Personal data patterns
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("mail ada@acme.example now", "mail [REDACTED:email] now"),
+        ("card 4111 1111 1111 1111.", "card [REDACTED:credit_card]."),
+        ("card 4111-1111-1111-1111", "card [REDACTED:credit_card]"),
+        ("call +1 415 555 0100 today", "call [REDACTED:phone] today"),
+        ("call (415) 555-0100", "call [REDACTED:phone]"),
+        ("call 415-555-0100", "call [REDACTED:phone]"),
+        ("call +44 20 7946 0958", "call [REDACTED:phone]"),
+    ],
+)
+def test_personal_data_is_masked(text: str, expected: str) -> None:
+    assert masked(text, pii=["email", "phone", "credit_card"]) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "spend 48210.55 USD",
+        "impressions 1,204,550 and clicks 38,112",
+        "budget 10.000.000 EUR and 1.000.000.000",
+        "id 4111111111111112 fails Luhn",
+        "order 5550100123 has no separators",
+        "on 2026-11-03 10:30 and 11/03/2026",
+        "range 2024-2025, version 1.2.3, ip 192.168.10.20",
+        "account 1234567890123",
+        "ctr 2.1% cpm 4.35 roas 3.2x",
+        "trace 01a17f7e-d244-7192-8444-d31616de69a6",
+    ],
+)
+def test_metrics_dates_and_ids_are_not_personal_data(text: str) -> None:
+    assert masked(text, pii=["email", "phone", "credit_card"]) == text
+
+
+def test_customer_patterns_run_first_and_are_counted() -> None:
+    counts: dict[str, int] = {}
+    redaction = Redaction(patterns={"client_id": r"CL-\d{6}"}, pii=["email"], key=KEY)
+    assert redaction.text("CL-123456 and ada@acme.example", counts) == "[REDACTED:client_id] and [REDACTED:email]"
+    assert counts == {"client_id": 1, "email": 1}
+
+
+# The envelope
+
+
+def tool_turn(redaction: Redaction | None) -> dict[str, Any]:
+    return build_envelope(load_turn(read("pydantic_ai_tool_turn", "spans")), (), redaction)
+
+
+def without_the_answer(envelope: dict[str, Any]) -> str:
+    """The envelope minus the agent's answer, which Emet checks and so is never hidden.
+
+    The fixture's test model answers by echoing its tool results.
+    """
+    spans = [dict(s) for s in envelope["spans"]]
+    for entry in spans:
+        if entry.get("is_final_output"):
+            entry["payload"] = {k: v for k, v in entry["payload"].items() if k != "output_messages"}
+    return json.dumps(spans)
+
+
+def test_no_redaction_builds_exactly_what_it_built_before() -> None:
+    assert tool_turn(None) == build_envelope(load_turn(read("pydantic_ai_tool_turn", "spans")))
+    assert "emet.masking" not in json.dumps(tool_turn(None))
+
+
+def test_a_masked_turn_sends_none_of_the_listed_values() -> None:
+    redaction = Redaction(hide=["tool_results"], terms={"acme": ["Acme"]}, pii=["email"], key=KEY)
+    text = without_the_answer(tool_turn(redaction))
+    # The spend figure is in tool results, so it must be gone from the tool span and every message copy
+    for value in ("48210.55", "6800", "acme", "ada@"):
+        assert value not in text.lower()
+    assert "[HIDDEN:tool_result]" in text
+
+
+def test_hidden_tool_arguments_keep_their_key_so_emet_sees_them_withheld() -> None:
+    envelope = tool_turn(Redaction(hide=["tool_arguments"]))
+    tools = [s for s in envelope["spans"] if s["kind"] == "tool"]
+    assert {t["payload"]["arguments"] for t in tools} == {"[HIDDEN:tool_arguments]"}
+    calls = [
+        p
+        for s in envelope["spans"]
+        if s["kind"] == "model"
+        for m in s["payload"].get("input_messages", []) + s["payload"].get("output_messages", [])
+        for p in m["parts"]
+        if p["type"] == "tool_call"
+    ]
+    assert calls and {p["arguments"] for p in calls} == {"[HIDDEN:tool_arguments]"}
+
+
+def test_hide_tools_hides_one_tool_everywhere_and_nothing_else() -> None:
+    envelope = tool_turn(Redaction(hide_tools=["get_spend"]))
+    text = without_the_answer(envelope)
+    assert "48210.55" not in text
+    assert "6800" in text  # get_daily is untouched
+    get_spend = next(s for s in envelope["spans"] if s.get("tool_name") == "get_spend")
+    assert get_spend["payload"] == {"arguments": "[HIDDEN:tool_arguments]", "result": "[HIDDEN:tool_result]"}
+
+
+def test_hiding_user_messages_and_the_user() -> None:
+    envelope = tool_turn(Redaction(hide=["user_messages", "user"]))
+    text = json.dumps(envelope)
+    assert "What did we spend on paid search?" not in text
+    assert "[HIDDEN:user_message]" in text
+    assert envelope["enduser_ref"] == ""
+
+
+def test_the_user_goes_through_the_same_rules() -> None:
+    assert tool_turn(Redaction(pii=["email"]))["enduser_ref"] == "[REDACTED:email]"
+
+
+def test_fields_mask_values_inside_json_string_results() -> None:
+    envelope = build_envelope(
+        turn_of(
+            span(
+                1,
+                None,
+                "tool",
+                op(
+                    "execute_tool",
+                    **{
+                        "gen_ai.tool.name": "lookup",
+                        "gen_ai.tool.call.arguments": '{"q": 1}',
+                        "gen_ai.tool.call.result": '[{"Account_Number": 99812, "spend": 120.5}]',
+                    },
+                ),
+            )
+        ),
+        (),
+        Redaction(fields=["account_number"]),
+    )
+    result = json.loads(envelope["spans"][1]["payload"]["result"])
+    assert result == [{"Account_Number": "[MASKED:account_number]", "spend": 120.5}]
+
+
+def test_the_manifest_says_what_ran_and_never_names_a_client() -> None:
+    redaction = Redaction(hide=["tool_results"], terms=TERMS, pii=["email"], key=KEY)
+    envelope = tool_turn(redaction)
+    manifest = envelope["spans"][0]["attributes"]["emet.masking"]
+    assert manifest["version"] == 1
+    assert manifest["hidden"] == ["tool_results"]
+    assert manifest["rules"] == ["email", "term"]
+    assert manifest["placeholder_prefix"] == "Client_"
+    assert manifest["counts"]["hidden:tool_results"] >= 1
+    assert manifest["counts"]["secret"] >= 2
+    assert "acme" not in json.dumps(manifest).lower()
+    assert envelope["spans"][0]["attributes"]["emet.redactions"] >= sum(
+        v for k, v in manifest["counts"].items() if not k.startswith("hidden:")
+    )
+
+
+def test_environment_adds_hiding_and_never_removes_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EMET_HIDE_TOOL_RESULTS", "true")
+    monkeypatch.setenv("EMET_HIDE_USER", "no")
+    from_env = from_environment(None)
+    assert from_env is not None and from_env.hide == {"tool_results"}
+    combined = from_environment(Redaction(hide=["tool_arguments"]))
+    assert combined is not None and combined.hide == {"tool_arguments", "tool_results"}
+    monkeypatch.delenv("EMET_HIDE_TOOL_RESULTS")
+    assert from_environment(None) is None
+
+
+def test_hidden_retrieval_documents_and_memory_records_keep_a_valid_shape() -> None:
+    documents = json.dumps([{"id": "d1", "content": "Acme renewal terms"}])
+    envelope = build_envelope(
+        turn_of(
+            span(1, None, "agent", op("invoke_agent")),
+            span(2, 1, "search", op("retrieval", **{"gen_ai.retrieval.documents": documents})),
+            span(3, 1, "recall", op("search_memory", **{"gen_ai.memory.records": documents})),
+        ),
+        (),
+        Redaction(hide=["retrieval_documents"]),
+    )
+    search, recall = envelope["spans"][1], envelope["spans"][2]
+    assert search["payload"]["documents"] == ["[HIDDEN:retrieval_documents]"]
+    assert recall["payload"]["records"] == [{"content": "[HIDDEN:retrieval_documents]"}]
+    assert "Acme" not in json.dumps(envelope)
+
+
+@pytest.mark.parametrize("result", ["[not json", "{also not", "plain text", "[1, 2]"])
+def test_fields_leave_text_that_is_not_a_json_object_as_text(result: str) -> None:
+    envelope = build_envelope(
+        turn_of(
+            span(
+                1,
+                None,
+                "tool",
+                op("execute_tool", **{"gen_ai.tool.call.arguments": "{}", "gen_ai.tool.call.result": result}),
+            )
+        ),
+        (),
+        Redaction(fields=["account_number"]),
+    )
+    assert envelope["spans"][1]["payload"]["result"] == result

@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- `configure(redaction=emet_sdk.Redaction(...))` masks your own data inside your process before a turn is sent: `hide` withholds tool arguments, tool results, retrieval documents, the user's messages or the user; `hide_tools` withholds every call to named tools; `terms` gives each client a stable placeholder keyed with your secret; `patterns`, `pii` and `fields` mask by regular expression, built-in personal data pattern or JSON key; and `mask` runs your own function last. A turn whose `mask` function fails is skipped as `mask_failed`, never sent unmasked.
+- The `EMET_HIDE_*` variables add hiding without a code change, and `EMET_REDACTION_KEY` holds the key for `terms`.
+- A turn sent with `redaction` carries `emet.masking`: which rules ran and how often, never what they matched. With no `redaction`, what is sent is unchanged.
 - `report()` and `areport()` read Emet's report on a turn back into your app. Keep what the block gives you, `with emet_sdk.turn(...) as sent`, and call `emet_sdk.report(sent, timeout=30)` once the block has closed, or pass the `trace` of a delivery result. The call waits as long as Emet asks between reads and stops at your timeout. A timeout of 0 never waits, so use it with a trace id and give a turn you just sent a few seconds.
 - The result is a `ReportResult`. `flagged` says whether Emet disputed a claim, and `document` is the report as Emet returned it: the answer, its status, and every claim with its verdict and where it sits in the answer. Without a report, `status` says why: `not_ready`, `not_assessed`, `failed`, `not_found`, `refused`, `rate_limited`, `not_sent` or `unavailable`.
 - Reading a report never raises into your app. A network or server error is a result like any other.

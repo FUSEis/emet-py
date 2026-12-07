@@ -475,3 +475,67 @@ def test_report_refuses_to_wait_on_the_sdks_own_thread(emet: dict[str, Any]) -> 
     assert emet_sdk.flush(5)
     assert seen == [("emet-sdk", ReportResult("unavailable", "sdk_thread"))]
     assert emet["reads"] == []
+
+
+MASKING_KEY = "m" * 32
+
+
+def test_redaction_masks_the_bytes_that_are_sent(posts: list[dict[str, Any]]) -> None:
+    redaction = emet_sdk.Redaction(terms={"acme": ["Acme"]}, pii=["email"], key=MASKING_KEY)
+    emet_sdk.configure(redaction=redaction)
+    chat_turn(f"Acme asked, write to ada@acme.example, key {MASKING_KEY}")
+    assert emet_sdk.flush(5)
+    [post] = posts
+    sent = json.dumps(post["batch"])
+    for leaked in ("Acme", "ada@", MASKING_KEY):
+        assert leaked not in sent
+    assert str(redaction.placeholder("acme")) in sent
+    [root] = [s for s in post["batch"]["spans"] if s["kind"] == "turn"]
+    assert root["attributes"]["emet.masking"]["rules"] == ["email", "term"]
+
+
+def test_a_failing_mask_skips_the_turn_and_never_sends_it(
+    posts: list[dict[str, Any]], caplog: pytest.LogCaptureFixture
+) -> None:
+    def broken(envelope: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError("client data in the message")
+
+    results: list[DeliveryResult] = []
+    emet_sdk.configure(on_delivery=results.append, redaction=emet_sdk.Redaction(mask=broken))
+    chat_turn()
+    assert emet_sdk.flush(5)
+    assert posts == []
+    assert [(r["status"], r["reason"]) for r in results] == [("skipped", "mask_failed")]
+    # Only the exception type is logged; its message may hold the data being masked
+    assert "RuntimeError" in caplog.text and "client data" not in caplog.text
+
+
+def test_a_mask_that_returns_nothing_skips_the_turn(posts: list[dict[str, Any]]) -> None:
+    results: list[DeliveryResult] = []
+    emet_sdk.configure(on_delivery=results.append, redaction=emet_sdk.Redaction(mask=lambda envelope: None))  # pyright: ignore[reportArgumentType]
+    chat_turn()
+    assert emet_sdk.flush(5)
+    assert (posts, [r["reason"] for r in results]) == ([], ["mask_failed"])
+
+
+def test_mask_sees_the_turn_after_every_rule_and_its_result_is_sent(posts: list[dict[str, Any]]) -> None:
+    seen: list[str] = []
+
+    def mask(envelope: dict[str, Any]) -> dict[str, Any]:
+        seen.append(json.dumps(envelope))
+        envelope["enduser_ref"] = "someone"
+        return envelope
+
+    emet_sdk.configure(redaction=emet_sdk.Redaction(pii=["email"], mask=mask))
+    chat_turn("ada@acme.example")
+    assert emet_sdk.flush(5)
+    assert "ada@" not in seen[0]
+    assert posts[0]["batch"]["enduser_ref"] == "someone"
+
+
+def test_emet_hide_variables_apply_without_code(monkeypatch: pytest.MonkeyPatch, posts: list[dict[str, Any]]) -> None:
+    monkeypatch.setenv("EMET_HIDE_USER_MESSAGES", "true")
+    emet_sdk.configure()
+    chat_turn("a client secret question")
+    assert emet_sdk.flush(5)
+    assert "a client secret question" not in json.dumps(posts[0]["batch"])

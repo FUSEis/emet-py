@@ -5,10 +5,14 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import json
 import math
 import re
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from emet_sdk._masking import Redaction
 
 # (kind, pattern, group kept in front of the redaction)
 EMET_KEY = re.compile(r"\b[A-Za-z0-9]{8}\.[A-Za-z0-9]{32}\b")
@@ -101,29 +105,60 @@ def walk(value: Any, transform: Callable[[str], str]) -> Any:
 
 
 class Scrubber:
-    """Redacts and cleans every string, counting redactions."""
+    """Redacts and cleans every string, counting redactions per rule."""
 
-    def __init__(self, secrets: tuple[str, ...] = ()) -> None:
+    def __init__(self, secrets: tuple[str, ...] = (), redaction: Redaction | None = None) -> None:
         self.secrets = secrets
+        self.redaction = redaction
         self.redactions = 0
+        self.counts: dict[str, int] = {}
 
     def text(self, text: str) -> str:
         if BASE64_RUN.match(text):
             return media_descriptor("base64", text.strip())
         text, count = redact(clean_text(text), self.secrets)
         self.redactions += count
+        if self.redaction is not None:
+            if count:
+                self.counts["secret"] = self.counts.get("secret", 0) + count
+            before = sum(self.counts.values())
+            text = self.redaction.text(text, self.counts)
+            self.redactions += sum(self.counts.values()) - before
         return text
 
     def __call__(self, value: Any) -> Any:
         if isinstance(value, dict):
             out: dict[Any, Any] = {}
             for key, item in value.items():  # pyright: ignore[reportUnknownVariableType]
-                if isinstance(key, str) and isinstance(item, str) and item and SENSITIVE_KEY.match(key):
-                    self.redactions += 1
+                if isinstance(key, str) and self.redaction is not None and self.redaction.masks_field(key):
+                    self._count("field")
+                    out[self.text(key)] = f"[MASKED:{clean_text(key).lower()[:64]}]"
+                elif isinstance(key, str) and isinstance(item, str) and item and SENSITIVE_KEY.match(key):
+                    self._count("secret_field")
                     out[self.text(key)] = "[REDACTED:secret_field]"
                 else:
                     out[self.text(key) if isinstance(key, str) else key] = self(item)
             return out
         if isinstance(value, list):
             return [self(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
+        if isinstance(value, str) and self.redaction is not None and self.redaction.fields:
+            # A tool result often arrives as a JSON string; its keys are fields too
+            decoded = _json_container(value)
+            if decoded is not None:
+                return json.dumps(self(decoded), ensure_ascii=False)
         return walk(value, self.text)
+
+    def _count(self, name: str) -> None:
+        self.redactions += 1
+        if self.redaction is not None:
+            self.counts[name] = self.counts.get(name, 0) + 1
+
+
+def _json_container(text: str) -> Any:
+    if not text.lstrip().startswith(("{", "[")):
+        return None
+    try:
+        decoded: Any = json.loads(text)
+    except ValueError:
+        return None
+    return decoded if isinstance(decoded, dict | list) else None  # pyright: ignore[reportUnknownVariableType]

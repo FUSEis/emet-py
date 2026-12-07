@@ -15,6 +15,7 @@ from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import StatusCode
 
 from emet_sdk._ids import CONVERSATION_ID_MAX, SPAN_ID_MAX, TRACE_ID_MAX, bounded, identifier
+from emet_sdk._masking import HIDE_PLACEHOLDERS, Redaction
 from emet_sdk._processor import CapturedTurn
 from emet_sdk._redact import Scrubber, clean_text, media_descriptor
 from emet_sdk._version import VERSION
@@ -65,7 +66,9 @@ class TurnSkipped(Exception):
         self.reason = reason
 
 
-def build_envelope(captured: CapturedTurn, secrets: tuple[str, ...] = ()) -> dict[str, Any]:
+def build_envelope(
+    captured: CapturedTurn, secrets: tuple[str, ...] = (), redaction: Redaction | None = None
+) -> dict[str, Any]:
     """Returns the envelope for one turn, or raises TurnSkipped when it has nothing Emet can take."""
     info = captured.info
     if captured.skipped:
@@ -97,7 +100,8 @@ def build_envelope(captured: CapturedTurn, secrets: tuple[str, ...] = ()) -> dic
     root = tops[0]
     started_at = _time(min(s.start_time or 0 for s in candidates))
     ended_at = _time(max(_end(s) for s in candidates))
-    scrub = Scrubber(secrets)
+    scrub = Scrubber(secrets, redaction)
+    hidden_calls = _hidden_calls(candidates, redaction)
     out: list[dict[str, Any]] = []
     if _attrs(root).get(OPERATION) in TURN_OPERATIONS:
         root_id = _span_id(root)
@@ -116,7 +120,7 @@ def build_envelope(captured: CapturedTurn, secrets: tuple[str, ...] = ()) -> dic
             }
         )
     for span in candidates:
-        entry = _span(span, scrub)
+        entry = _span(span, scrub, redaction, hidden_calls)
         if entry["span_id"] == root_id:
             entry.update(kind="turn", started_at=started_at, ended_at=ended_at)
             entry.pop("payload", None)
@@ -126,13 +130,15 @@ def build_envelope(captured: CapturedTurn, secrets: tuple[str, ...] = ()) -> dic
     _mark_final_output(out, {_span_id(s): _end(s) for s in candidates})
     if scrub.redactions:
         out[0].setdefault("attributes", {})["emet.redactions"] = scrub.redactions
+    if redaction is not None:
+        out[0].setdefault("attributes", {})["emet.masking"] = redaction.manifest(scrub.counts)
 
     trace_id = identifier(f"{root.context.trace_id:032x}-{root_id}" if root.context else root_id, TRACE_ID_MAX)
     envelope: dict[str, Any] = {
         "tenant_ref": info.tenant_ref,
         "conversation_id": identifier(info.conversation_id, CONVERSATION_ID_MAX),
         "trace_id": trace_id,
-        "enduser_ref": info.user if info.user and len(info.user) <= 255 else "",
+        "enduser_ref": _enduser(info.user, redaction, scrub),
         "ingestion_mode": "sdk",
         "semconv_version": SEMCONV_VERSION,
         "resource": Scrubber(secrets)(_resource(root)),
@@ -176,7 +182,35 @@ def _tokens(value: Any) -> int | None:
     return min(value, MAX_TOKENS)
 
 
-def _span(span: ReadableSpan, scrub: Scrubber) -> dict[str, Any]:
+def _enduser(user: str | None, redaction: Redaction | None, scrub: Scrubber) -> str:
+    if not user or (redaction is not None and redaction.hides("user")):
+        return ""
+    if redaction is not None:
+        user = redaction.text(user, scrub.counts)
+    return user if len(user) <= 255 else ""
+
+
+def _hidden_calls(spans: Sequence[ReadableSpan], redaction: Redaction | None) -> set[str]:
+    """Ids of the tool calls whose tool is in hide_tools, so their copies inside messages are hidden too."""
+    if redaction is None or not redaction.hide_tools:
+        return set()
+    calls: set[str] = set()
+    for span in spans:
+        attrs = _attrs(span)
+        call_id = attrs.get("gen_ai.tool.call.id")
+        if attrs.get("gen_ai.tool.name") in redaction.hide_tools and isinstance(call_id, str):
+            calls.add(call_id)
+        for attribute in ("gen_ai.input.messages", "gen_ai.output.messages"):
+            for message in _messages(_decode(attrs.get(attribute))) or []:
+                for part in message.get("parts", []):
+                    if part.get("type") == "tool_call" and part.get("name") in redaction.hide_tools and part.get("id"):
+                        calls.add(str(part["id"]))
+    return calls
+
+
+def _span(
+    span: ReadableSpan, scrub: Scrubber, redaction: Redaction | None = None, hidden_calls: set[str] | None = None
+) -> dict[str, Any]:
     attrs = _attrs(span)
     operation = str(attrs[OPERATION])
     kind = OPERATION_KINDS.get(operation, "unknown")
@@ -215,7 +249,7 @@ def _span(span: ReadableSpan, scrub: Scrubber) -> dict[str, Any]:
     attributes = _attributes(attrs, scrub)
     if attributes:
         entry["attributes"] = attributes
-    payload = _payload(kind, attrs, scrub)
+    payload = _payload(kind, attrs, scrub, redaction, hidden_calls or set())
     if payload:
         entry["payload"] = payload
     return entry
@@ -285,12 +319,26 @@ def _object_or_string(value: Any) -> Any:
     return json.dumps(value, ensure_ascii=False, default=str)
 
 
-def _payload(kind: str, attrs: Mapping[str, Any], scrub: Scrubber) -> dict[str, Any]:
+def _payload(
+    kind: str,
+    attrs: Mapping[str, Any],
+    scrub: Scrubber,
+    redaction: Redaction | None = None,
+    hidden_calls: set[str] | None = None,
+) -> dict[str, Any]:
     payload: dict[str, Any] = {}
     if kind == "tool":
-        for key, attribute in (("arguments", "gen_ai.tool.call.arguments"), ("result", "gen_ai.tool.call.result")):
+        whole_tool = redaction is not None and attrs.get("gen_ai.tool.name") in redaction.hide_tools
+        for key, attribute, category in (
+            ("arguments", "gen_ai.tool.call.arguments", "tool_arguments"),
+            ("result", "gen_ai.tool.call.result", "tool_results"),
+        ):
             if attribute in attrs:
-                payload[key] = _object_or_string(attrs[attribute])
+                if whole_tool or (redaction is not None and redaction.hides(category)):
+                    payload[key] = HIDE_PLACEHOLDERS[category]
+                    _count_hidden(scrub, category)
+                else:
+                    payload[key] = _object_or_string(attrs[attribute])
     elif kind == "model":
         system_texts: list[str] = []
         for key, attribute in (
@@ -300,6 +348,8 @@ def _payload(kind: str, attrs: Mapping[str, Any], scrub: Scrubber) -> dict[str, 
             messages = _messages(_decode(attrs.get(attribute)))
             if messages is None:
                 continue
+            if redaction is not None:
+                _hide_messages(messages, redaction, hidden_calls or set(), scrub)
             if key == "input_messages":
                 system_texts += [t for m in messages if m.get("role") == "system" for t in _part_texts(m.get("parts"))]
                 messages = [m for m in messages if m.get("role") != "system"]
@@ -318,8 +368,42 @@ def _payload(kind: str, attrs: Mapping[str, Any], scrub: Scrubber) -> dict[str, 
             payload["query"] = query
         items = _decode(attrs.get(f"{prefix}documents" if kind == "retrieval" else f"{prefix}records"))
         if isinstance(items, list):
+            if redaction is not None and redaction.hides("retrieval_documents"):
+                placeholder = HIDE_PLACEHOLDERS["retrieval_documents"]
+                items = [placeholder] if kind == "retrieval" else [{"content": placeholder}]
+                _count_hidden(scrub, "retrieval_documents")
             payload["documents" if kind == "retrieval" else "records"] = items
     return scrub(payload)
+
+
+def _count_hidden(scrub: Scrubber, category: str) -> None:
+    scrub.counts[f"hidden:{category}"] = scrub.counts.get(f"hidden:{category}", 0) + 1
+
+
+def _hide_messages(
+    messages: list[dict[str, Any]], redaction: Redaction, hidden_calls: set[str], scrub: Scrubber
+) -> None:
+    """Hides the copies of tool calls, tool results and the user's text that travel inside model messages."""
+    for message in messages:
+        for part in message.get("parts", []):
+            kind, call_id = part.get("type"), str(part.get("id") or "")
+            whole_tool = call_id in hidden_calls or part.get("name") in redaction.hide_tools
+            hide_arguments = whole_tool or redaction.hides("tool_arguments")
+            hide_result = whole_tool or redaction.hides("tool_results")
+            if kind == "tool_call" and "arguments" in part and hide_arguments:
+                part["arguments"] = HIDE_PLACEHOLDERS["tool_arguments"]
+                _count_hidden(scrub, "tool_arguments")
+            elif kind == "tool_call_response" and "response" in part and hide_result:
+                part["response"] = HIDE_PLACEHOLDERS["tool_results"]
+                _count_hidden(scrub, "tool_results")
+            elif (
+                kind in ("text", None)
+                and message.get("role") == "user"
+                and part.get("content")
+                and redaction.hides("user_messages")
+            ):
+                part["content"] = HIDE_PLACEHOLDERS["user_messages"]
+                _count_hidden(scrub, "user_messages")
 
 
 def _part_texts(parts: Any) -> list[str]:
