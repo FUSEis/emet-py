@@ -403,12 +403,10 @@ def test_a_hiding_variable_that_is_not_true_or_false_raises(value: str, monkeypa
         from_environment(None)
 
 
-def test_an_unknown_hiding_variable_is_logged(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_an_unknown_hiding_variable_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("EMET_HIDE_TOOL_RESULT", "true")
-    assert from_environment(None) is None
-    assert "EMET_HIDE_TOOL_RESULT" in caplog.text
+    with pytest.raises(ValueError, match="EMET_HIDE_TOOL_RESULT is not a hiding variable"):
+        from_environment(None)
 
 
 def test_hidden_retrieval_documents_and_memory_records_keep_a_valid_shape() -> None:
@@ -596,6 +594,59 @@ def test_openai_shaped_tool_calls_are_hidden() -> None:
     assert "SECRET" not in json.dumps(envelope)
 
 
+def test_legacy_function_calls_and_openai_responses_are_hidden() -> None:
+    messages = json.dumps(
+        [
+            {"role": "assistant", "function_call": {"name": "crm_lookup", "arguments": "SECRET-LEGACY"}},
+            {"role": "assistant", "tool_calls": [{"id": "c9", "function": {"name": "crm_lookup", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c9", "content": "SECRET-RESPONSE"},
+        ]
+    )
+    envelope = build_envelope(
+        turn_of(
+            span(1, None, "agent", op("invoke_agent")),
+            span(2, 1, "chat", op("chat", **{"gen_ai.input.messages": messages})),
+        ),
+        (),
+        Redaction(hide_tools=["crm_lookup"]),
+    )
+    assert "SECRET" not in json.dumps(envelope)
+
+
+def test_a_masked_field_key_is_masked_in_its_marker_too() -> None:
+    result = json.dumps({"acme_ssn": "123"})
+    redaction = Redaction(terms={"acme": ["Acme"]}, fields=["acme_ssn"], key=KEY)
+    envelope = build_envelope(turn_of(span(1, None, "agent", op("invoke_agent")), tool_span(result)), (), redaction)
+    assert "acme" not in json.dumps(envelope).lower()
+
+
+def test_floats_escaped_strings_and_numeric_terms_are_masked() -> None:
+    arguments = json.dumps({"rate": 4111111111111111.0, "client": 3141})
+    result = json.dumps("Notes:\nAcme")
+    redaction = Redaction(terms={"pi": ["3141"], "acme": ["Acme"]}, patterns={"card": r"^\d{16}\.0$"}, key=KEY)
+    arguments_attribute = {"gen_ai.tool.call.arguments": arguments}
+    envelope = build_envelope(
+        turn_of(span(1, None, "agent", op("invoke_agent")), tool_span(result, **arguments_attribute)), (), redaction
+    )
+    payload = envelope["spans"][1]["payload"]
+    assert payload["arguments"] == {"rate": "[REDACTED:card]", "client": redaction.placeholder("pi")}
+    assert "Acme" not in json.dumps(envelope)
+
+
+def session_envelope(session: str, redaction: Redaction) -> dict[str, Any]:
+    root = span(1, None, "agent", op("invoke_agent", **{"session.id": session}))
+    return build_envelope(CapturedTurn(TurnInfo(1, "t", "c", None), (root,)), (), redaction)
+
+
+def test_a_long_masked_session_keeps_its_hash_and_counts_once() -> None:
+    redaction = Redaction(pii=["email"], key=KEY)
+    first = session_envelope("bob@example.com " + "x" * 300 + "1", redaction)["session_ref"]
+    second = session_envelope("bob@example.com " + "x" * 300 + "2", redaction)["session_ref"]
+    assert first != second and len(first) <= 255
+    envelope = session_envelope("bob@example.com", redaction)
+    assert envelope["spans"][0]["attributes"]["emet.masking"]["counts"]["email"] == 1
+
+
 def test_masked_ids_stay_distinct() -> None:
     redaction = Redaction(pii=["email"], patterns={"order": r"\d{6,}"}, key=KEY)
     root = span(1, None, "agent", op("invoke_agent"))
@@ -616,13 +667,27 @@ def test_a_visible_tools_error_message_is_still_sent() -> None:
 
 
 def test_ids_and_resource_go_through_the_same_rules() -> None:
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import ReadableSpan
+    from opentelemetry.trace import SpanContext
+
     redaction = Redaction(terms={"acme": ["Acme"]}, pii=["email"], key=KEY)
     acme = str(redaction.placeholder("acme"))
-    root = span(1, None, "agent", op("invoke_agent", **{"session.id": "bob@example.com acme-session-1"}))
+    root = ReadableSpan(
+        name="agent",
+        context=SpanContext(1, 1, is_remote=False),
+        resource=Resource(
+            {"service.version": "x" * 245 + " bob@example.com", "deployment.environment.name": "acme-prod"}
+        ),
+        attributes=op("invoke_agent", **{"session.id": "bob@example.com acme-session-1"}),
+        start_time=1,
+        end_time=2,
+    )
     envelope = build_envelope(CapturedTurn(TurnInfo(1, "t", "acme-thread-42", None), (root,)), (), redaction)
     assert envelope["session_ref"].startswith(f"[REDACTED:email] {acme}-session-1:")
     assert envelope["conversation_id"].startswith(f"{acme}-thread-42")
     assert "acme" not in json.dumps(envelope).lower()
+    assert "bob@" not in json.dumps(envelope) and envelope["resource"]["deployment.environment.name"] == f"{acme}-prod"
 
 
 def test_hiding_user_messages_hides_the_retrieval_query_and_old_message_shapes() -> None:

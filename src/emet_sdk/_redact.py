@@ -11,6 +11,8 @@ import re
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+from emet_sdk._masking import PLACEHOLDER_PREFIX
+
 if TYPE_CHECKING:
     from emet_sdk._masking import Redaction
 
@@ -132,7 +134,8 @@ class Scrubber:
             for key, item in value.items():  # pyright: ignore[reportUnknownVariableType]
                 if isinstance(key, str) and self.redaction is not None and self.redaction.masks_field(key):
                     self._count("field")
-                    out[self.text(key)] = f"[MASKED:{clean_text(key).lower()[:64]}]"
+                    masked_key = self.text(key)
+                    out[masked_key] = f"[MASKED:{masked_key.lower()[:64]}]"
                 elif isinstance(key, str) and isinstance(item, str) and item and SENSITIVE_KEY.match(key):
                     self._count("secret_field")
                     out[self.text(key)] = "[REDACTED:secret_field]"
@@ -149,12 +152,13 @@ class Scrubber:
                 masked = self(decoded)
                 if masked != decoded:
                     return json.dumps(masked, ensure_ascii=False)
-        if isinstance(value, int) and not isinstance(value, bool) and self.redaction is not None:
+        number = isinstance(value, int) and not isinstance(value, bool)
+        if self.redaction is not None and (number or (isinstance(value, float) and math.isfinite(value))):
             # A number can be an account or card number; it is masked only when rules replace every digit
             digits = str(value)
             counts: dict[str, int] = {}
             masked = self.redaction.text(digits, counts)
-            if masked != digits and not re.search(r"\d", re.sub(r"\[REDACTED:[^\]]*\]", "", masked)):
+            if masked != digits and not re.search(r"\d", _PLACEHOLDERS.sub("", masked)):
                 for name, count in counts.items():
                     self.counts[name] = self.counts.get(name, 0) + count
                 self.redactions += 1
@@ -167,11 +171,17 @@ class Scrubber:
             self.counts[name] = self.counts.get(name, 0) + 1
 
 
+# What masking writes in place of a value, so the digits of a placeholder are not taken for the number's own
+_PLACEHOLDERS = re.compile(r"\[REDACTED:[^\]]*\]|" + re.escape(PLACEHOLDER_PREFIX) + r"[0-9a-f]+")
+
+
 def _json_container(text: str) -> Any:
-    if not text.lstrip().startswith(("{", "[")):
+    """A JSON object, array or string held in text, or None. A string counts only when it holds an escape."""
+    stripped = text.lstrip()
+    if not stripped.startswith(("{", "[", '"')) or (stripped.startswith('"') and "\\" not in text):
         return None
     try:
         decoded: Any = json.loads(text)
     except ValueError:
         return None
-    return decoded if isinstance(decoded, dict | list) else None  # pyright: ignore[reportUnknownVariableType]
+    return decoded if isinstance(decoded, dict | list | str) else None  # pyright: ignore[reportUnknownVariableType]

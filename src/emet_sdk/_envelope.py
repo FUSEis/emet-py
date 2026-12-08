@@ -8,7 +8,7 @@ import hashlib
 import hmac
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -68,7 +68,10 @@ class TurnSkipped(Exception):
 
 
 def build_envelope(
-    captured: CapturedTurn, secrets: tuple[str, ...] = (), redaction: Redaction | None = None
+    captured: CapturedTurn,
+    secrets: tuple[str, ...] = (),
+    redaction: Redaction | None = None,
+    service_name: str | None = None,
 ) -> dict[str, Any]:
     """Returns the envelope for one turn, or raises TurnSkipped when it has nothing Emet can take."""
     info = captured.info
@@ -142,13 +145,22 @@ def build_envelope(
     # Every top-level string goes through the same rules, before the counts are read
     enduser = _enduser(info.user, redaction, scrub)
     conversation_id = _masked_id(info.conversation_id, redaction, scrub, CONVERSATION_ID_MAX)
-    resource = (scrub if redaction is not None else Scrubber(secrets))(_resource(root))
+    if redaction is None:
+        resource = Scrubber(secrets)(_resource(root))
+        if service_name:
+            resource["service.name"] = Scrubber(secrets).text(service_name)
+    else:
+        # Masked whole, then cut, so a name across the 255-character cut is still masked
+        resource = _resource(root, scrub.text)
+        if service_name:
+            resource["service.name"] = scrub.text(service_name)[:255]
     session = _attrs(root).get("session.id")
     session_ref = ""
     if isinstance(session, str) and session:
         session_ref = Scrubber(secrets).text(bounded(session, 255))
-        if redaction is not None and scrub.text(session_ref) != session_ref:
-            session_ref = bounded(f"{scrub.text(session_ref)}:{_raw_digest(session, redaction, scrub)}", 255)
+        masked_session = scrub.text(session) if redaction is not None else session
+        if redaction is not None and masked_session != session:
+            session_ref = f"{bounded(masked_session, 255 - 17)}:{_raw_digest(session, redaction, scrub)}"
     if scrub.redactions:
         out[0].setdefault("attributes", {})["emet.redactions"] = scrub.redactions
     if redaction is not None:
@@ -243,6 +255,11 @@ def _hidden_calls(spans: Sequence[ReadableSpan], redaction: Redaction | None) ->
                 for part in message.get("parts", []):
                     if part.get("type") == "tool_call" and part.get("name") in redaction.hide_tools and part.get("id"):
                         calls.add(str(part["id"]))
+                # The OpenAI shape: tool_calls[].function.name, answered by a message with tool_call_id
+                for call in message.get("tool_calls") or []:
+                    function = call.get("function") if isinstance(call, dict) else None
+                    if isinstance(function, dict) and function.get("name") in redaction.hide_tools and call.get("id"):
+                        calls.add(str(call["id"]))
     return calls
 
 
@@ -469,8 +486,9 @@ def _hide_messages(
             ):
                 message["content"] = HIDE_PLACEHOLDERS["tool_results"]
                 _count_hidden(scrub, "tool_results")
-        # The OpenAI shape keeps a call's arguments under tool_calls[].function
-        for call in message.get("tool_calls") or []:
+        # The OpenAI shape keeps a call's arguments under tool_calls[].function, or function_call in older ones
+        legacy = message.get("function_call")
+        for call in [*(message.get("tool_calls") or []), *([{"function": legacy}] if legacy else [])]:
             function = call.get("function") if isinstance(call, dict) else None
             if (
                 isinstance(function, dict)
@@ -569,10 +587,10 @@ def _mark_final_output(spans: list[dict[str, Any]], ends: dict[str, int]) -> Non
         last["is_final_output"] = True
 
 
-def _resource(span: ReadableSpan) -> dict[str, Any]:
+def _resource(span: ReadableSpan, mask: Callable[[str], str] | None = None) -> dict[str, Any]:
     attrs = span.resource.attributes
     resource: dict[str, Any] = {
-        key: str(attrs[key])[:255]
+        key: (mask(str(attrs[key])) if mask else str(attrs[key]))[:255]
         for key in ("service.name", "service.version", "deployment.environment.name")
         if isinstance(attrs.get(key), str) and attrs[key]
     }

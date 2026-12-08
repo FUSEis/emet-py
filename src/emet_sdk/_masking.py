@@ -166,7 +166,9 @@ class Redaction:
             spelled = [alias.strip() for alias in [name, *_names(aliases, f"terms[{name!r}]", name)] if alias.strip()]
             if not spelled:
                 raise ValueError("A term needs a name or an alias that is not blank.")
-            placeholder = PLACEHOLDER_PREFIX + hmac.new(self.key, name.lower().encode(), hashlib.sha256).hexdigest()[:8]
+            placeholder = (
+                PLACEHOLDER_PREFIX + hmac.new(self.key, name.lower().encode(), hashlib.sha256).hexdigest()[:12]
+            )
             if placeholder in self._display:
                 raise ValueError(f"Two terms share a placeholder: {name!r}. Rename one of them.")
             self._display[placeholder] = spelled[1] if len(spelled) > 1 else spelled[0]
@@ -278,6 +280,9 @@ class Redaction:
         }
         if self._terms is not None:
             manifest["placeholder_prefix"] = PLACEHOLDER_PREFIX
+        if self.mask is not None:
+            # The mask function runs after this is written; Emet only learns that it ran
+            manifest["mask"] = True
         return manifest
 
 
@@ -328,12 +333,13 @@ def _add(counts: dict[str, int], name: str, count: int) -> None:
 def from_environment(code: Redaction | None) -> Redaction | None:
     """Adds the EMET_HIDE_* switches. Environment can only add hiding, never remove what code hides.
 
-    A value that is neither true nor false raises, so a typo never silently sends what it meant to hide.
+    An unknown EMET_HIDE_* name, or a value that is neither true nor false, raises, so a typo never silently sends
+    what it meant to hide.
     """
     known = {f"EMET_HIDE_{c.upper()}": c for c in HIDE_CATEGORIES}
     for variable in sorted(os.environ):
         if variable.startswith("EMET_HIDE_") and variable not in known:
-            logger.warning("Emet ignores %s; the hiding variables are %s", variable, ", ".join(sorted(known)))
+            raise ValueError(f"{variable} is not a hiding variable; they are {', '.join(sorted(known))}.")
     hidden: set[str] = set()
     for variable, category in known.items():
         value = os.environ.get(variable, "").strip().lower()

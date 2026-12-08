@@ -18,7 +18,6 @@ from emet_sdk._delivery import DeliveryResult, captured, new_result
 from emet_sdk._envelope import TurnSkipped, build_envelope
 from emet_sdk._masking import Redaction, from_environment
 from emet_sdk._processor import CapturedTurn, EmetSpanProcessor
-from emet_sdk._redact import Scrubber
 from emet_sdk._report import ReportResult, Reports
 from emet_sdk._transport import DEFAULT_ENDPOINT, ENDPOINT_VARIABLE, Sender, resolve_endpoint
 from emet_sdk._turn import TurnInfo
@@ -72,18 +71,20 @@ class _Pipeline:
 
     def _send(self, turn: CapturedTurn) -> DeliveryResult:
         try:
-            envelope = build_envelope(turn, self._secrets, self._redaction)
+            envelope = build_envelope(turn, self._secrets, self._redaction, self._service_name)
         except TurnSkipped as skipped:
             return new_result("skipped", skipped.reason)
-        if self._service_name:
-            envelope["resource"]["service.name"] = Scrubber(self._secrets, self._redaction).text(self._service_name)
         if self._redaction is not None and self._redaction.mask is not None:
             try:
                 masked = self._redaction.mask(envelope)
             except Exception as error:  # noqa: BLE001  (never send the unmasked turn)
                 logger.warning("Emet's mask function raised %s; the turn was not sent", type(error).__name__)
                 return new_result("skipped", "mask_failed")
-            if not isinstance(masked, dict) or not isinstance(masked.get("spans"), list):  # pyright: ignore[reportUnnecessaryIsInstance]
+            if (
+                not isinstance(masked, dict)  # pyright: ignore[reportUnnecessaryIsInstance]
+                or not isinstance(masked.get("spans"), list)
+                or not set(envelope) <= set(masked)  # pyright: ignore[reportUnknownArgumentType]
+            ):
                 logger.warning("Emet's mask function did not return the envelope; the turn was not sent")
                 return new_result("skipped", "mask_failed")
             envelope = masked

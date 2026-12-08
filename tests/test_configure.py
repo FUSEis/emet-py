@@ -550,6 +550,27 @@ def test_a_mask_that_returns_nothing_skips_the_turn(posts: list[dict[str, Any]])
     assert (posts, [r["reason"] for r in results]) == ([], ["mask_failed"])
 
 
+def test_a_mask_that_drops_envelope_fields_skips_the_turn(posts: list[dict[str, Any]]) -> None:
+    results: list[DeliveryResult] = []
+    redaction = emet_sdk.Redaction(mask=lambda envelope: {"spans": envelope["spans"]})
+    emet_sdk.configure(on_delivery=results.append, redaction=redaction)
+    chat_turn()
+    assert emet_sdk.flush(5)
+    assert (posts, [r["reason"] for r in results]) == ([], ["mask_failed"])
+
+
+def test_a_masked_service_name_is_counted_and_the_mask_is_reported(posts: list[dict[str, Any]]) -> None:
+    redaction = emet_sdk.Redaction(terms={"acme": ["Acme"]}, mask=lambda envelope: envelope, key=MASKING_KEY)
+    emet_sdk.configure(service_name="acme-reports", redaction=redaction)
+    chat_turn()
+    assert emet_sdk.flush(5)
+    batch = posts[0]["batch"]
+    assert batch["resource"]["service.name"] == f"{redaction.placeholder('acme')}-reports"
+    [root] = [s for s in batch["spans"] if s["kind"] == "turn"]
+    assert root["attributes"]["emet.masking"]["counts"]["term"] >= 1
+    assert root["attributes"]["emet.masking"]["mask"] is True
+
+
 def test_mask_sees_the_turn_after_every_rule_and_its_result_is_sent(posts: list[dict[str, Any]]) -> None:
     seen: list[str] = []
 
