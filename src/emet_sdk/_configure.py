@@ -146,8 +146,12 @@ def configure(
     global _processor, _worker, _reports, _said_off, _said_bad_endpoint, _said_bad_provider
     # An explicit bad endpoint raises here, before anything is installed
     origin, source = resolve_endpoint(endpoint, None) if endpoint is not None else (DEFAULT_ENDPOINT, "")
-    # Read here, outside the lock, so a bad EMET_HIDE_* value or rule raises at startup like a bad endpoint
-    redaction = from_environment(redaction)
+    try:
+        redaction = from_environment(redaction)
+    except ValueError as error:
+        # A bad EMET_HIDE_* value turns Emet off: it never sends what it meant to hide, and never stops the app
+        logger.error("Emet is off: %s", error)
+        return
     with _lock:
         if _processor is not None:
             return

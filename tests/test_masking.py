@@ -92,14 +92,53 @@ def test_a_longer_client_name_keeps_its_own_placeholder() -> None:
 
 @pytest.mark.parametrize(
     "text",
-    ["P\u0130NNACLE", "P\u0131nnacle", "pinnacle", "\u017fterling", "STERLING", "Société Générale", "societe generale"],
+    [
+        "P\u0130NNACLE",
+        "P\u0131nnacle",
+        "pinnacle",
+        "\u017fterling",
+        "STERLING",
+        "Société Générale",
+        "Socie\u0301te\u0301 Ge\u0301ne\u0301rale",
+        "NESTLÉ",
+        "Nestle\u0301",
+    ],
 )
 def test_case_and_accent_variants_never_crash_and_are_masked(text: str) -> None:
-    redaction = Redaction(terms={"p": ["Pinnacle"], "s": ["Sterling"], "sg": ["Société Générale"]}, key=KEY)
+    terms = {"p": ["Pinnacle"], "s": ["Sterling"], "sg": ["Société Générale"], "n": ["Nestle"]}
+    redaction = Redaction(terms=terms, key=KEY)
     counts: dict[str, int] = {}
     masked_text = redaction.text(f"about {text} today", counts)
     assert masked_text.startswith("about Client_") and masked_text.endswith(" today")
     assert counts == {"term": 1}
+
+
+def test_an_accented_alias_leaves_the_plain_word_alone() -> None:
+    # Accents fold one way: alias Nestle matches Nestlé, but alias Rosé never turns "rose" into a client
+    assert masked("CTR rose 12% and Rosé spend", terms={"r": ["Rosé"]}).startswith("CTR rose 12% and Client_")
+
+
+def test_a_curly_apostrophe_matches_a_straight_one() -> None:
+    assert masked("L\u2019Oreal spend", terms={"loreal": ["L'Oreal"]}).startswith("Client_")
+
+
+@pytest.mark.parametrize("text", ["Acme2026 launch", "acme24_bf", "Q4Acme spend"])
+def test_a_name_next_to_digits_is_masked(text: str) -> None:
+    assert "acme" not in masked(text, terms=TERMS).lower()
+
+
+@pytest.mark.parametrize(
+    "text", ["Spend for Target. Media costs rose 4%.", "Top client: Target.\nMedia fees were flat."]
+)
+def test_a_two_word_name_never_spans_a_sentence_break(text: str) -> None:
+    redaction = Redaction(terms={"target": ["Target"], "target media": ["Target Media"]}, key=KEY)
+    out = redaction.text(text, {})
+    assert str(redaction.placeholder("target")) in out and "Media" in out
+    assert str(redaction.placeholder("target media")) not in out
+
+
+def test_an_alias_with_digits_keeps_digit_edges() -> None:
+    assert masked("13M impressions and 3M spend", terms={"3m": ["3M"]}).startswith("13M impressions and Client_")
 
 
 def test_a_name_inside_a_longer_word_is_left_alone() -> None:
@@ -182,6 +221,17 @@ def test_the_key_can_come_from_the_environment(monkeypatch: pytest.MonkeyPatch) 
         ("call 0161-496-0000", "call [REDACTED:phone]"),
         ("amex 378282246310005", "amex [REDACTED:credit_card]"),
         ("mc 5555555555554444", "mc [REDACTED:credit_card]"),
+        ("call +34 612 345 678", "call [REDACTED:phone]"),
+        ("call +351 912 345 678", "call [REDACTED:phone]"),
+        ("call +48 512 345 678", "call [REDACTED:phone]"),
+        ("maestro 6759713216021178", "maestro [REDACTED:credit_card]"),
+        ("maestro 5059163975401980", "maestro [REDACTED:credit_card]"),
+        ("mir 2200718413166217", "mir [REDACTED:credit_card]"),
+        ("rupay 6083234555492034", "rupay [REDACTED:credit_card]"),
+        (
+            "escaped x\\n4111111111111111 and y\\n+14155552671",
+            "escaped x\\n[REDACTED:credit_card] and y\\n[REDACTED:phone]",
+        ),
     ],
 )
 def test_personal_data_is_masked(text: str, expected: str) -> None:
@@ -208,6 +258,9 @@ def test_personal_data_is_masked(text: str, expected: str) -> None:
         "SKU 12-3456-7890",
         "growth +250 000 000 impressions and +1.204.550 clicks",
         "uuid 12345678-1234-1234-1234-123456789012",
+        "+12345678 impressions and +12500000",
+        "pi +3.14159265 and +0.12345678",
+        "at +37.7749295,-122.4194155",
     ],
 )
 def test_metrics_dates_and_ids_are_not_personal_data(text: str) -> None:
@@ -425,6 +478,21 @@ def test_rules_see_through_json_escapes_in_list_results(result: str) -> None:
     assert json.loads(envelope["spans"][1]["payload"]["result"])[0].startswith("Notes:\nClient_")
 
 
+@pytest.mark.parametrize(
+    "result",
+    [
+        str([{"note": "x\nAcme renewed", "card": "y\n4111111111111111"}]),
+        "\n".join(json.dumps({"note": f"{i}\nAcme", "card": "\n4111111111111111"}) for i in range(2)),
+        json.dumps(json.dumps(["\nAcme", "\n4111111111111111"])),
+    ],
+)
+def test_escapes_in_text_that_is_not_one_json_value_are_boundaries(result: str) -> None:
+    redaction = Redaction(terms={"acme": ["Acme"]}, pii=["credit_card"], key=KEY)
+    envelope = build_envelope(turn_of(span(1, None, "agent", op("invoke_agent")), tool_span(result)), (), redaction)
+    sent = json.dumps(envelope)
+    assert "Acme" not in sent and "4111" not in sent
+
+
 def test_a_json_result_no_rule_touches_is_sent_byte_for_byte() -> None:
     result = '[{"spend": 0.10, "cpm": 1E3}]'
     envelope = build_envelope(
@@ -434,7 +502,7 @@ def test_a_json_result_no_rule_touches_is_sent_byte_for_byte() -> None:
 
 
 def test_numbers_are_masked_only_when_a_rule_matches_all_of_them() -> None:
-    arguments = json.dumps({"account": 12345678, "card": 4111111111111111, "spend": 48210})
+    arguments = json.dumps({"account": 12345678, "card": 4111111111111111, "spend": 48210, "long": 123456789})
     redaction = Redaction(patterns={"acct": r"\b\d{8}\b"}, pii=["credit_card"], key=KEY)
     envelope = build_envelope(
         turn_of(
@@ -447,7 +515,14 @@ def test_numbers_are_masked_only_when_a_rule_matches_all_of_them() -> None:
         "account": "[REDACTED:acct]",
         "card": "[REDACTED:credit_card]",
         "spend": 48210,
+        "long": 123456789,
     }
+    # A rule that matches part of a number leaves it whole
+    partial = Redaction(patterns={"acct": r"\d{4}"}, key=KEY)
+    envelope = build_envelope(
+        turn_of(span(1, None, "agent", op("invoke_agent")), tool_span(json.dumps({"n": 48210}))), (), partial
+    )
+    assert envelope["spans"][1]["payload"]["result"] == {"n": 48210}
 
 
 def failing_tool(**rules: Any) -> dict[str, Any]:
@@ -465,6 +540,76 @@ def test_a_hidden_tools_error_message_is_hidden_and_its_type_kept(rules: dict[st
     assert "postgres" not in json.dumps(envelope)
 
 
+def failed(span_id: int, parent: int | None, name: str, attributes: dict[str, Any], message: str) -> Any:
+    from opentelemetry.sdk.trace import ReadableSpan
+    from opentelemetry.trace import SpanContext, Status, StatusCode
+
+    return ReadableSpan(
+        name=name,
+        context=SpanContext(1, span_id, is_remote=False),
+        parent=SpanContext(1, parent, is_remote=False) if parent else None,
+        attributes=attributes,
+        status=Status(StatusCode.ERROR, message),
+        start_time=1,
+        end_time=2,
+    )
+
+
+def test_a_hidden_tools_error_is_hidden_on_its_ancestors_only() -> None:
+    crm = op("execute_tool", **{"gen_ai.tool.name": "crm_lookup", "gen_ai.tool.call.arguments": "{}"})
+    spend = op("execute_tool", **{"gen_ai.tool.name": "get_spend", "gen_ai.tool.call.arguments": "{}"})
+    envelope = build_envelope(
+        turn_of(
+            failed(1, None, "agent", op("invoke_agent"), "agent failed: LookupError('CRM row:\\nBob')"),
+            failed(2, 1, "crm", crm, "CRM row:\nBob"),
+            failed(3, 1, "spend", spend, "Campaign 2291 Not found"),
+        ),
+        (),
+        Redaction(hide_tools=["crm_lookup"]),
+    )
+    messages = {s["name"]: s["error_message"] for s in envelope["spans"]}
+    assert messages == {
+        "agent": "[HIDDEN:tool_error]",
+        "crm": "[HIDDEN:tool_error]",
+        "spend": "Campaign 2291 Not found",
+    }
+
+
+def test_openai_shaped_tool_calls_are_hidden() -> None:
+    messages = json.dumps(
+        [
+            {
+                "role": "assistant",
+                "tool_calls": [{"id": "c1", "function": {"name": "crm_lookup", "arguments": "SECRET-ARG"}}],
+            },
+            {"role": "function", "name": "crm_lookup", "content": "SECRET-FN"},
+        ]
+    )
+    envelope = build_envelope(
+        turn_of(
+            span(1, None, "agent", op("invoke_agent")),
+            span(2, 1, "chat", op("chat", **{"gen_ai.input.messages": messages})),
+        ),
+        (),
+        Redaction(hide_tools=["crm_lookup"]),
+    )
+    assert "SECRET" not in json.dumps(envelope)
+
+
+def test_masked_ids_stay_distinct() -> None:
+    redaction = Redaction(pii=["email"], patterns={"order": r"\d{6,}"}, key=KEY)
+    root = span(1, None, "agent", op("invoke_agent"))
+
+    def ids(conversation: str) -> str:
+        envelope = build_envelope(CapturedTurn(TurnInfo(1, "t", conversation, None), (root,)), (), redaction)
+        return envelope["conversation_id"]
+
+    assert ids("bob@example.com") != ids("alice@example.org")
+    assert ids("1234567") != ids("7654321")
+    assert ids("1234567") == ids("1234567")
+    assert "example" not in ids("bob@example.com") and "1234567" not in ids("1234567")
+
+
 def test_a_visible_tools_error_message_is_still_sent() -> None:
     [tool] = [s for s in failing_tool(pii=["email"])["spans"] if s["kind"] == "tool"]
     assert "postgres" in tool["error_message"]
@@ -475,7 +620,7 @@ def test_ids_and_resource_go_through_the_same_rules() -> None:
     acme = str(redaction.placeholder("acme"))
     root = span(1, None, "agent", op("invoke_agent", **{"session.id": "bob@example.com acme-session-1"}))
     envelope = build_envelope(CapturedTurn(TurnInfo(1, "t", "acme-thread-42", None), (root,)), (), redaction)
-    assert envelope["session_ref"] == f"[REDACTED:email] {acme}-session-1"
+    assert envelope["session_ref"].startswith(f"[REDACTED:email] {acme}-session-1:")
     assert envelope["conversation_id"].startswith(f"{acme}-thread-42")
     assert "acme" not in json.dumps(envelope).lower()
 

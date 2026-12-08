@@ -150,10 +150,13 @@ class Scrubber:
                 if masked != decoded:
                     return json.dumps(masked, ensure_ascii=False)
         if isinstance(value, int) and not isinstance(value, bool) and self.redaction is not None:
-            # A number can be an account or card number; it is masked only when a rule matches all of it
+            # A number can be an account or card number; it is masked only when rules replace every digit
             digits = str(value)
-            masked = self.redaction.text(digits, self.counts)
-            if masked != digits:
+            counts: dict[str, int] = {}
+            masked = self.redaction.text(digits, counts)
+            if masked != digits and not re.search(r"\d", re.sub(r"\[REDACTED:[^\]]*\]", "", masked)):
+                for name, count in counts.items():
+                    self.counts[name] = self.counts.get(name, 0) + count
                 self.redactions += 1
                 return masked
         return walk(value, self.text)

@@ -31,8 +31,10 @@ _FALSE = ("", "0", "false", "no", "off")
 
 logger = logging.getLogger("emet_sdk")
 
+# A JSON or repr escape such as \n before a value is a boundary, though its n is a letter
+_ESCAPED = r"(?<=\\[nrtbf])"
 EMAIL = re.compile(r"(?<![\w.%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}(?!\w)")
-CARD = re.compile(r"(?<![\w.,\-])\d(?:[ \-]?\d){12,18}(?![\w%]|[.,\-]\d)")
+CARD = re.compile(r"(?:(?<![\w.,\-])|" + _ESCAPED + r")\d(?:[ \-]?\d){12,18}(?![\w%]|[.,\-]\d)")
 # Brand prefixes and lengths, so a long id or timestamp that passes Luhn by chance is not a card
 _CARD_BRANDS = (
     (r"4", (13, 16, 19)),
@@ -42,20 +44,24 @@ _CARD_BRANDS = (
     (r"6(?:011|5|4[4-9])", (16, 19)),
     (r"35(?:2[89]|[3-8]\d)", (16, 19)),
     (r"62", (16, 17, 18, 19)),
+    (r"5[06-8]|6\d", (16, 19)),  # Maestro; shorter ones are caught when written in groups of four
+    (r"220[0-4]", (16, 17, 18, 19)),  # Mir
+    (r"60|65|8[12]", (16,)),  # RuPay
 )
 PHONE = re.compile(
-    r"(?<![\w+.,\-/])"
+    r"(?:(?<![\w+.,\-/])|" + _ESCAPED + ")"
     r"(?:\+\d{1,3}(?:[ .\-]?\(?\d{1,4}\)?)(?:[ .\-]?\d{1,4}){1,5}"  # international, with +
     r"|\(\d{2,4}\)[ .\-]?\d{3,4}[ .\-]?\d{3,4}"  # area code in brackets
     r"|(?:1[ .\-])?\d{3,4}([.\-])\d{3,4}\1\d{4})"  # 415-555-0100, 0161.496.0000
     r"(?![\w%]|[.,\-]\d)"
 )
 DATE = re.compile(r"\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}/\d{2,4}")
-# Signed figures grouped in thousands, such as +250 000 000 or +1.204.550, are growth, not phones
-_SIGNED_FIGURE = re.compile(r"\+\d{1,3}(?:[ .,]\d{3})+")
-# What may sit between the words of an alias: Acme Corp, acme-corp, acme_corp, acme.corp, acme%20corp
-_GAP = r"(?:[\s\-_.]|%20)+"
-_GAP_TEXT = re.compile(_GAP)
+# Signed figures grouped by , or . in thousands, such as +1,204,550 or +1.204.550, are growth, not phones
+_SIGNED_FIGURE = re.compile(r"\+\d{1,3}(?:([.,])\d{3})(?:\1\d{3})*")
+# What may sit between the words of an alias: Acme Corp, acme-corp, acme_corp, acme.corp, acme%20corp.
+# A dot counts only inside a token, so "Target. Media" across a sentence break is two words, not one name
+_GAP = r"(?:[ \t\-_]|%20|\.(?=\w))+"
+_GAP_TEXT = re.compile(r"(?:[\s\-_.]|%20)+")
 
 
 def _luhn(digits: str) -> bool:
@@ -71,8 +77,11 @@ def _card(match: re.Match[str]) -> bool:
     digits = re.sub(r"\D", "", text)
     if len(set(re.findall(r"[ \-]", text))) > 1:
         return False
-    brand = any(re.match(prefix, digits) and len(digits) in lengths for prefix, lengths in _CARD_BRANDS)
-    return brand and _luhn(digits)
+    if not _luhn(digits):
+        return False
+    # Written in groups of four, any brand length is a card; a bare run needs the brand's own length
+    grouped = re.fullmatch(r"\d{4}([ \-])\d{4}\1\d{4}\1\d{1,7}", text) is not None
+    return any(re.match(prefix, digits) and (grouped or len(digits) in lengths) for prefix, lengths in _CARD_BRANDS)
 
 
 def _phone(match: re.Match[str]) -> bool:
@@ -81,7 +90,15 @@ def _phone(match: re.Match[str]) -> bool:
     if DATE.search(text):
         return False
     if text.startswith("+"):
-        return 8 <= len(digits) <= 15 and not _SIGNED_FIGURE.fullmatch(text)
+        if _SIGNED_FIGURE.fullmatch(text) or re.search(r"\.\d{5,}", text):
+            return False
+        # +250 000 000 is growth; a phone grouped in threes, +34 612 345 678, is longer
+        if re.fullmatch(r"\+\d{1,3}(?: \d{3})+", text) and len(digits) <= 10:
+            return False
+        # Unseparated, only the E.164 length; +12345678 impressions is a figure
+        if not re.search(r"[ .\-()]", text):
+            return 11 <= len(digits) <= 15
+        return 8 <= len(digits) <= 15
     return 10 <= len(digits) <= 11
 
 
@@ -131,6 +148,7 @@ class Redaction:
         self._placeholders: dict[str, str] = {}
         self._display: dict[str, str] = {}
         self._terms: re.Pattern[str] | None = None
+        self._accented: dict[str, set[str]] = {}
         if terms:
             self._compile_terms(terms)
 
@@ -141,7 +159,9 @@ class Redaction:
                 "Keep it secret: anyone holding it can test guesses against the placeholders."
             )
         owners: dict[str, str] = {}
-        spellings: set[str] = set()
+        # Folded aliases whose every spelling has accents: text must keep them, so alias Rosé leaves "rose" alone
+        accented: dict[str, set[str]] = {}
+        plain: set[str] = set()
         for name, aliases in terms.items():
             spelled = [alias.strip() for alias in [name, *_names(aliases, f"terms[{name!r}]", name)] if alias.strip()]
             if not spelled:
@@ -150,24 +170,34 @@ class Redaction:
             if placeholder in self._display:
                 raise ValueError(f"Two terms share a placeholder: {name!r}. Rename one of them.")
             self._display[placeholder] = spelled[1] if len(spelled) > 1 else spelled[0]
-            for alias in spelled:
-                alias = _norm(alias)
+            for spelling in spelled:
+                alias = _norm(spelling)
                 if not alias:
                     continue
                 owner = owners.setdefault(alias, name)
                 if owner != name:
                     raise ValueError(f"The alias {alias!r} belongs to both {owner!r} and {name!r}.")
                 self._placeholders[alias] = placeholder
-            # The regex matches the alias as written as well as folded, so accented text still matches
-            spellings.update({_words(alias) for alias in spelled} | {_words(alias.casefold()) for alias in spelled})
-            spellings.update(self._placeholders)
-        # Longest first, so "Acme Corp" wins over "Acme". Words of an alias may be joined by space, -, _, . or %20,
-        # and a trailing dot is not part of the match, so "Initech Co." still matches before a space
-        alternatives = sorted(filter(None, spellings), key=len, reverse=True)
-        body = "|".join(_GAP.join(re.escape(word) for word in alias.split()) for alias in alternatives)
-        # A name is a whole word: letters and digits around it make another word, but _ - . / @ : separate,
-        # so acme_spend, acme-prod and ops@acme.example all mask the name and keep the rest of the token
-        self._terms = re.compile(rf"(?<![^\W_])(?P<term>{body})(?![^\W_])", re.IGNORECASE)
+                strict = _strict(spelling)
+                if strict == alias:
+                    plain.add(alias)
+                else:
+                    accented.setdefault(alias, set()).add(strict)
+        self._accented = {alias: forms for alias, forms in accented.items() if alias not in plain}
+        # Matched on folded text, so case, accents and Unicode forms all match. Longest first, so "Acme Corp" wins
+        # over "Acme". Words may be joined by space, -, _, %20 or a dot inside a token; a trailing dot is not
+        # part of the match, so "Initech Co." still matches before a space
+        alternatives = sorted(self._placeholders, key=len, reverse=True)
+        body = "|".join(
+            # A digit at either end of an alias is a word edge too, so 3M leaves 13M alone
+            ("(?<!\\d)" if alias[0].isdigit() else "")
+            + _GAP.join(re.escape(word) for word in alias.split())
+            + ("(?!\\d)" if alias[-1].isdigit() else "")
+            for alias in alternatives
+        )
+        # A name is a whole word: letters around it make another word, but digits, _ - . / @ : separate,
+        # so acme_spend, Acme2026, acme-prod and ops@acme.example all mask the name and keep the rest
+        self._terms = re.compile(rf"(?:(?<![^\W\d_])|{_ESCAPED})(?P<term>{body})(?![^\W\d_])")
 
     @property
     def placeholder_names(self) -> dict[str, str]:
@@ -206,24 +236,35 @@ class Redaction:
 
             text = pattern.sub(replace, text)
         if self._terms is not None:
-            terms = self._terms
-
-            def swap(match: re.Match[str]) -> str:
-                _add(counts, "term", 1)
-                return self._owner(match.group("term"))
-
-            text = terms.sub(swap, text)
+            text = self._swap_terms(text, counts)
         return text
 
-    def _owner(self, matched: str) -> str:
-        """The placeholder for matched text. Never raises: the regex folds case more widely than lower()."""
-        placeholder = self._placeholders.get(_norm(matched))
-        if placeholder is not None:
-            return placeholder
-        for alias, candidate in self._placeholders.items():
-            if re.fullmatch(_GAP.join(re.escape(word) for word in alias.split()), matched, re.IGNORECASE):
-                return candidate
-        return "[REDACTED:term]"
+    def _swap_terms(self, text: str, counts: dict[str, int]) -> str:
+        folded, index = _folded(text)
+        out: list[str] = []
+        last = 0
+        for match in self._terms.finditer(folded) if self._terms else ():
+            start, end = match.span("term")
+            if index is not None:
+                # Back to the original text, with any combining accents after the last letter
+                start, end = index[start], index[end - 1] + 1
+                while end < len(text) and unicodedata.combining(text[end]):
+                    end += 1
+            placeholder = self._owner(text[start:end])
+            if placeholder is None:
+                continue
+            out += [text[last:start], placeholder]
+            last = end
+            _add(counts, "term", 1)
+        return "".join([*out, text[last:]]) if out else text
+
+    def _owner(self, matched: str) -> str | None:
+        """The placeholder for matched text, None when an accented alias's accents are missing. Never raises."""
+        alias = _norm(matched)
+        forms = self._accented.get(alias)
+        if forms is not None and _strict(matched) not in forms:
+            return None
+        return self._placeholders.get(alias, "[REDACTED:term]")
 
     def manifest(self, counts: Mapping[str, int]) -> dict[str, Any]:
         """What ran on this turn, for Emet to say which checks masking weakened. Never names a term."""
@@ -243,11 +284,30 @@ class Redaction:
 def _norm(name: str) -> str:
     """Folds case and accents the way IGNORECASE matching does, and joins the words of an alias by one space."""
     folded = "".join(c for c in unicodedata.normalize("NFKD", name.casefold()) if not unicodedata.combining(c))
-    return " ".join(_GAP_TEXT.sub(" ", folded.replace("\u0131", "i")).rstrip(".").split())
+    return " ".join(_GAP_TEXT.sub(" ", folded.replace("\u0131", "i").replace("\u2019", "'")).rstrip(".").split())
 
 
-def _words(alias: str) -> str:
-    return " ".join(_GAP_TEXT.sub(" ", alias.lower()).rstrip(". ").split())
+def _fold(letter: str) -> str:
+    folded = unicodedata.normalize("NFKD", letter.casefold())
+    return "".join(c for c in folded if not unicodedata.combining(c)).replace("\u0131", "i").replace("\u2019", "'")
+
+
+_FOLDS: dict[str, str] = {}
+
+
+def _folded(text: str) -> tuple[str, list[int] | None]:
+    """Text with case and accents folded, and for each folded character the index of its original one."""
+    if text.isascii():
+        return text.lower(), None
+    pieces = [_FOLDS.get(c) or _FOLDS.setdefault(c, _fold(c)) if not c.isascii() else c.lower() for c in text]
+    index = [position for position, piece in enumerate(pieces) for _ in piece]
+    return "".join(pieces), index
+
+
+def _strict(name: str) -> str:
+    """Like _norm, but keeps accents."""
+    folded = unicodedata.normalize("NFC", name.casefold()).replace("\u2019", "'")
+    return " ".join(_GAP_TEXT.sub(" ", folded).rstrip(".").split())
 
 
 def _names(value: Any, argument: str, example: str) -> tuple[str, ...]:

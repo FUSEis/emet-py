@@ -571,3 +571,12 @@ def test_emet_hide_variables_apply_without_code(monkeypatch: pytest.MonkeyPatch,
     chat_turn("a client secret question")
     assert emet_sdk.flush(5)
     assert "a client secret question" not in json.dumps(posts[0]["batch"])
+
+
+def test_a_bad_hiding_variable_turns_emet_off_without_raising(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("EMET_HIDE_USER", "enabled")
+    emet_sdk.configure()
+    assert _configure._processor is None  # pyright: ignore[reportPrivateUsage]
+    assert "Emet is off: EMET_HIDE_USER must be true or false" in caplog.text

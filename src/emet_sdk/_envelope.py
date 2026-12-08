@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 from collections.abc import Mapping, Sequence
@@ -102,12 +103,16 @@ def build_envelope(
     ended_at = _time(max(_end(s) for s in candidates))
     scrub = Scrubber(secrets, redaction)
     hidden_calls = _hidden_calls(candidates, redaction)
-    # A hidden tool's exception also surfaces on the spans it propagates through
-    hidden_errors = {
-        _error_message(s)
-        for s in candidates
-        if _hides_tool_data(str(_attrs(s).get(OPERATION)), s, redaction, hidden_calls)
-    } - {""}
+    # A hidden tool's exception propagates through its ancestors, often wrapped, so their messages are hidden too
+    hidden_errors: set[str] = set()
+    for hidden in candidates:
+        if _error_message(hidden) and _hides_tool_data(
+            str(_attrs(hidden).get(OPERATION)), hidden, redaction, hidden_calls
+        ):
+            ancestor = _span_id(hidden)
+            while ancestor:
+                hidden_errors.add(ancestor)
+                ancestor = parents.get(ancestor, "")
     out: list[dict[str, Any]] = []
     if _attrs(root).get(OPERATION) in TURN_OPERATIONS:
         root_id = _span_id(root)
@@ -126,7 +131,7 @@ def build_envelope(
             }
         )
     for span in candidates:
-        entry = _span(span, scrub, redaction, hidden_calls, hidden_errors)
+        entry = _span(span, scrub, redaction, hidden_calls, _span_id(span) in hidden_errors)
         if entry["span_id"] == root_id:
             entry.update(kind="turn", started_at=started_at, ended_at=ended_at)
             entry.pop("payload", None)
@@ -136,12 +141,14 @@ def build_envelope(
     _mark_final_output(out, {_span_id(s): _end(s) for s in candidates})
     # Every top-level string goes through the same rules, before the counts are read
     enduser = _enduser(info.user, redaction, scrub)
-    conversation_id = info.conversation_id
-    if redaction is not None and conversation_id:
-        conversation_id = redaction.text(conversation_id, scrub.counts)
-    resource = scrub(_resource(root))
+    conversation_id = _masked_id(info.conversation_id, redaction, scrub, CONVERSATION_ID_MAX)
+    resource = (scrub if redaction is not None else Scrubber(secrets))(_resource(root))
     session = _attrs(root).get("session.id")
-    session_ref = scrub.text(bounded(session, 255)) if isinstance(session, str) and session else ""
+    session_ref = ""
+    if isinstance(session, str) and session:
+        session_ref = Scrubber(secrets).text(bounded(session, 255))
+        if redaction is not None and scrub.text(session_ref) != session_ref:
+            session_ref = bounded(f"{scrub.text(session_ref)}:{_raw_digest(session, redaction, scrub)}", 255)
     if scrub.redactions:
         out[0].setdefault("attributes", {})["emet.redactions"] = scrub.redactions
     if redaction is not None:
@@ -150,7 +157,7 @@ def build_envelope(
     trace_id = identifier(f"{root.context.trace_id:032x}-{root_id}" if root.context else root_id, TRACE_ID_MAX)
     envelope: dict[str, Any] = {
         "tenant_ref": info.tenant_ref,
-        "conversation_id": identifier(conversation_id, CONVERSATION_ID_MAX),
+        "conversation_id": conversation_id,
         "trace_id": trace_id,
         "enduser_ref": enduser,
         "ingestion_mode": "sdk",
@@ -195,6 +202,24 @@ def _tokens(value: Any) -> int | None:
     return min(value, MAX_TOKENS)
 
 
+def _masked_id(raw: str, redaction: Redaction | None, scrub: Scrubber, limit: int) -> str:
+    """An id after masking. When a rule changed it, a keyed digest of the raw id keeps distinct ids distinct.
+
+    The digest is keyed with the masking key, or else the application key, so it cannot be reversed by guessing.
+    """
+    if redaction is None:
+        return identifier(raw, limit)
+    masked = scrub.text(raw)
+    if masked == raw:
+        return identifier(raw, limit)
+    return identifier(f"{masked[: limit - 17]}:{_raw_digest(raw, redaction, scrub)}", limit)
+
+
+def _raw_digest(raw: str, redaction: Redaction, scrub: Scrubber) -> str:
+    key = redaction.key or (scrub.secrets[0].encode("utf-8") if scrub.secrets else b"")
+    return hmac.new(key, raw.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+
+
 def _enduser(user: str | None, redaction: Redaction | None, scrub: Scrubber) -> str:
     if not user or (redaction is not None and redaction.hides("user")):
         return ""
@@ -226,7 +251,7 @@ def _span(
     scrub: Scrubber,
     redaction: Redaction | None = None,
     hidden_calls: set[str] | None = None,
-    hidden_errors: set[str] | None = None,
+    hide_error: bool = False,
 ) -> dict[str, Any]:
     attrs = _attrs(span)
     operation = str(attrs[OPERATION])
@@ -262,7 +287,7 @@ def _span(
         reasons = attrs.get("gen_ai.response.finish_reasons")
         if isinstance(reasons, Sequence) and reasons and isinstance(reasons[0], str):
             entry["finish_reason"] = scrub.text(reasons[0])[:32]
-    entry.update(_error(span, scrub, hidden_errors or set()))
+    entry.update(_error(span, scrub, hide_error))
     attributes = _attributes(attrs, scrub)
     if attributes:
         entry["attributes"] = attributes
@@ -298,7 +323,7 @@ def _error_message(span: ReadableSpan) -> str:
     return message.split("Traceback (most recent call last)")[0].rstrip()
 
 
-def _error(span: ReadableSpan, scrub: Scrubber, hidden_errors: set[str] | None = None) -> dict[str, str]:
+def _error(span: ReadableSpan, scrub: Scrubber, hide_message: bool = False) -> dict[str, str]:
     if span.status.status_code is not StatusCode.ERROR:
         return {}
     error_type = _text(_exception(span).get("exception.type") or _attrs(span).get("error.type"), 64)
@@ -306,7 +331,7 @@ def _error(span: ReadableSpan, scrub: Scrubber, hidden_errors: set[str] | None =
     result = {}
     if error_type:
         result["error_type"] = scrub.text(error_type)
-    if message and any(hidden in message for hidden in hidden_errors or ()):
+    if message and hide_message:
         result["error_message"] = HIDDEN_TOOL_ERROR
         _count_hidden(scrub, "tool_error")
     elif message:
@@ -437,11 +462,27 @@ def _hide_messages(
             if role == "user" and redaction.hides("user_messages"):
                 message["content"] = HIDE_PLACEHOLDERS["user_messages"]
                 _count_hidden(scrub, "user_messages")
-            elif role == "tool" and (
-                redaction.hides("tool_results") or str(message.get("tool_call_id") or "") in hidden_calls
+            elif role in ("tool", "function") and (
+                redaction.hides("tool_results")
+                or str(message.get("tool_call_id") or "") in hidden_calls
+                or message.get("name") in redaction.hide_tools
             ):
                 message["content"] = HIDE_PLACEHOLDERS["tool_results"]
                 _count_hidden(scrub, "tool_results")
+        # The OpenAI shape keeps a call's arguments under tool_calls[].function
+        for call in message.get("tool_calls") or []:
+            function = call.get("function") if isinstance(call, dict) else None
+            if (
+                isinstance(function, dict)
+                and "arguments" in function
+                and (
+                    redaction.hides("tool_arguments")
+                    or function.get("name") in redaction.hide_tools
+                    or str(call.get("id") or "") in hidden_calls
+                )
+            ):
+                function["arguments"] = HIDE_PLACEHOLDERS["tool_arguments"]
+                _count_hidden(scrub, "tool_arguments")
         for part in message.get("parts", []):
             kind, call_id = part.get("type"), str(part.get("id") or "")
             whole_tool = call_id in hidden_calls or part.get("name") in redaction.hide_tools
