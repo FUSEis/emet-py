@@ -141,11 +141,21 @@ class Scrubber:
             return out
         if isinstance(value, list):
             return [self(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
-        if isinstance(value, str) and self.redaction is not None and self.redaction.fields:
-            # A tool result often arrives as a JSON string; its keys are fields too
+        if isinstance(value, str) and self.redaction is not None:
+            # A tool result often arrives as a JSON string. Its escapes (\n, \u00e9) hide names from the rules
+            # and its keys are fields, so masking runs on the decoded value; unchanged text is sent as it came
             decoded = _json_container(value)
             if decoded is not None:
-                return json.dumps(self(decoded), ensure_ascii=False)
+                masked = self(decoded)
+                if masked != decoded:
+                    return json.dumps(masked, ensure_ascii=False)
+        if isinstance(value, int) and not isinstance(value, bool) and self.redaction is not None:
+            # A number can be an account or card number; it is masked only when a rule matches all of it
+            digits = str(value)
+            masked = self.redaction.text(digits, self.counts)
+            if masked != digits:
+                self.redactions += 1
+                return masked
         return walk(value, self.text)
 
     def _count(self, name: str) -> None:

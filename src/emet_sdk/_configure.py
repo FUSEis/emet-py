@@ -76,7 +76,7 @@ class _Pipeline:
         except TurnSkipped as skipped:
             return new_result("skipped", skipped.reason)
         if self._service_name:
-            envelope["resource"]["service.name"] = Scrubber(self._secrets).text(self._service_name)
+            envelope["resource"]["service.name"] = Scrubber(self._secrets, self._redaction).text(self._service_name)
         if self._redaction is not None and self._redaction.mask is not None:
             try:
                 masked = self._redaction.mask(envelope)

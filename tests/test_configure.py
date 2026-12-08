@@ -494,6 +494,38 @@ def test_redaction_masks_the_bytes_that_are_sent(posts: list[dict[str, Any]]) ->
     assert root["attributes"]["emet.masking"]["rules"] == ["email", "term"]
 
 
+def test_every_listed_value_is_gone_from_the_bytes_that_are_sent(posts: list[dict[str, Any]]) -> None:
+    redaction = emet_sdk.Redaction(
+        hide=["tool_results"], terms={"acme": ["Acme"]}, pii=["email", "credit_card"], key=MASKING_KEY
+    )
+    emet_sdk.configure(redaction=redaction)
+    tracer = trace.get_tracer("test")
+    question = json.dumps([{"role": "user", "parts": [{"type": "text", "content": "Acme card 4111 1111 1111 1111?"}]}])
+    answer = json.dumps(
+        [{"role": "assistant", "parts": [{"type": "text", "content": "Acme spent 48210.55, ada@acme.example"}]}]
+    )
+    tool = {
+        "gen_ai.operation.name": "execute_tool",
+        "gen_ai.tool.name": "get_spend",
+        "gen_ai.tool.call.arguments": "{}",
+        "gen_ai.tool.call.result": json.dumps({"client": "Acme", "spend": 48210.55}),
+    }
+    chat = {"gen_ai.operation.name": "chat", "gen_ai.input.messages": question, "gen_ai.output.messages": answer}
+    with emet_sdk.turn("team", "acme-thread-1", user="ada@acme.example"):
+        with tracer.start_as_current_span("execute_tool get_spend", attributes=tool):
+            pass
+        with tracer.start_as_current_span("chat", attributes=chat):
+            pass
+    assert emet_sdk.flush(5)
+    [post] = posts
+    sent = json.dumps(post["batch"])
+    for leaked in ("Acme", "acme", "ada@", "4111", MASKING_KEY):
+        assert leaked not in sent
+    assert "[HIDDEN:tool_result]" in sent and "[REDACTED:credit_card]" in sent and "[REDACTED:email]" in sent
+    # The answer is masked, not hidden: its numbers stay for Emet to check
+    assert "48210.55" in sent and str(redaction.placeholder("acme")) in sent
+
+
 def test_a_failing_mask_skips_the_turn_and_never_sends_it(
     posts: list[dict[str, Any]], caplog: pytest.LogCaptureFixture
 ) -> None:

@@ -8,6 +8,8 @@ import pytest
 from emet_sdk import Redaction
 from emet_sdk._envelope import build_envelope
 from emet_sdk._masking import from_environment
+from emet_sdk._processor import CapturedTurn
+from emet_sdk._turn import TurnInfo
 from tests.fixtures import load_turn, read
 from tests.test_envelope import op, span, turn_of
 
@@ -50,12 +52,54 @@ def test_a_client_swap_stays_visible() -> None:
     assert claim == f"{globex}'s CTR was 2.1%"
 
 
-def test_a_name_inside_an_id_host_or_path_is_replaced_whole() -> None:
+def test_a_name_inside_an_id_host_or_path_is_replaced_and_the_rest_kept() -> None:
     redaction = Redaction(terms=TERMS, key=KEY)
     acme = redaction.placeholder("acme")
     text = redaction.text("see acme-prod-01, https://acme.com/report and ops@acme.example. Acme.", {})
     assert "acme" not in text.lower()
-    assert text == f"see {acme}, {acme} and {acme}. {acme}."
+    assert text == f"see {acme}-prod-01, https://{acme}.com/report and ops@{acme}.example. {acme}."
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Acme_Holiday_2026 campaign", "{acme}_Holiday_2026 campaign"),
+        ('{"acme_spend": 5}', '{{"{acme}_spend": 5}}'),
+        ("#acme_renewals and campaign_acme_q4", "#{acme}_renewals and campaign_{acme}_q4"),
+        ("acme-corp and acme_corp and acme%20corp", "{acme} and {acme} and {acme}"),
+        ("Acme/Globex", "{acme}/{globex}"),
+        ("Acme-Globex merger", "{acme}-{globex} merger"),
+        ("acme.com/reports/2026-12-04", "{acme}.com/reports/2026-12-04"),
+    ],
+)
+def test_names_joined_into_ids_are_masked_one_by_one(text: str, expected: str) -> None:
+    redaction = Redaction(terms=TERMS, key=KEY)
+    names = {"acme": redaction.placeholder("acme"), "globex": redaction.placeholder("globex")}
+    assert redaction.text(text, {}) == expected.format(**names)
+
+
+def test_an_alias_ending_in_a_dot_matches() -> None:
+    redaction = Redaction(terms={"x": ["Initech Co.", "Acme Inc."]}, key=KEY)
+    x = redaction.placeholder("x")
+    assert redaction.text("Initech Co. spend and Acme Inc. and initech co", {}) == f"{x}. spend and {x}. and {x}"
+
+
+def test_a_longer_client_name_keeps_its_own_placeholder() -> None:
+    redaction = Redaction(terms={"acme": ["Acme"], "acme bank": ["Acme Bank"]}, key=KEY)
+    acme, bank = redaction.placeholder("acme"), redaction.placeholder("acme bank")
+    assert redaction.text("Acme-Bank and Acme", {}) == f"{bank} and {acme}"
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["P\u0130NNACLE", "P\u0131nnacle", "pinnacle", "\u017fterling", "STERLING", "Société Générale", "societe generale"],
+)
+def test_case_and_accent_variants_never_crash_and_are_masked(text: str) -> None:
+    redaction = Redaction(terms={"p": ["Pinnacle"], "s": ["Sterling"], "sg": ["Société Générale"]}, key=KEY)
+    counts: dict[str, int] = {}
+    masked_text = redaction.text(f"about {text} today", counts)
+    assert masked_text.startswith("about Client_") and masked_text.endswith(" today")
+    assert counts == {"term": 1}
 
 
 def test_a_name_inside_a_longer_word_is_left_alone() -> None:
@@ -92,6 +136,25 @@ def test_a_bad_rule_raises_at_startup(rules: dict[str, Any], message: str, monke
         Redaction(**rules)
 
 
+@pytest.mark.parametrize(
+    "rules",
+    [
+        {"hide_tools": "crm_lookup"},
+        {"fields": "ssn"},
+        {"pii": "email"},
+        {"hide": "tool_results"},
+        {"terms": {"acme": "Acme"}, "key": KEY},
+    ],
+)
+def test_a_single_string_where_a_list_belongs_raises(rules: dict[str, Any]) -> None:
+    with pytest.raises(TypeError, match="takes a list"):
+        Redaction(**rules)
+
+
+def test_a_generator_of_rules_is_read_once() -> None:
+    assert Redaction(pii=(name for name in ["phone", "email"])).pii == ("email", "phone")
+
+
 def test_the_key_can_come_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("EMET_REDACTION_KEY", KEY)
     assert Redaction(terms=TERMS).placeholder("acme") == Redaction(terms=TERMS, key=KEY).placeholder("acme")
@@ -110,6 +173,15 @@ def test_the_key_can_come_from_the_environment(monkeypatch: pytest.MonkeyPatch) 
         ("call (415) 555-0100", "call [REDACTED:phone]"),
         ("call 415-555-0100", "call [REDACTED:phone]"),
         ("call +44 20 7946 0958", "call [REDACTED:phone]"),
+        ("call +14155552671", "call [REDACTED:phone]"),
+        ("call +33 1 23 45 67 89", "call [REDACTED:phone]"),
+        ("call +49 30 12345678", "call [REDACTED:phone]"),
+        ("call +61 2 9876 5432", "call [REDACTED:phone]"),
+        ("call +81 3-1234-5678", "call [REDACTED:phone]"),
+        ("call 1-800-555-0100", "call [REDACTED:phone]"),
+        ("call 0161-496-0000", "call [REDACTED:phone]"),
+        ("amex 378282246310005", "amex [REDACTED:credit_card]"),
+        ("mc 5555555555554444", "mc [REDACTED:credit_card]"),
     ],
 )
 def test_personal_data_is_masked(text: str, expected: str) -> None:
@@ -129,6 +201,13 @@ def test_personal_data_is_masked(text: str, expected: str) -> None:
         "account 1234567890123",
         "ctr 2.1% cpm 4.35 roas 3.2x",
         "trace 01a17f7e-d244-7192-8444-d31616de69a6",
+        "ts 1733616000001 and ad_id 120210000000000002",
+        "cost_micros 1700000000004",
+        "years 2023 2024 2025 2026",
+        "ORD-1234-5678-9012 and order 1001-2002-3003",
+        "SKU 12-3456-7890",
+        "growth +250 000 000 impressions and +1.204.550 clicks",
+        "uuid 12345678-1234-1234-1234-123456789012",
     ],
 )
 def test_metrics_dates_and_ids_are_not_personal_data(text: str) -> None:
@@ -256,10 +335,27 @@ def test_environment_adds_hiding_and_never_removes_it(monkeypatch: pytest.Monkey
     monkeypatch.setenv("EMET_HIDE_USER", "no")
     from_env = from_environment(None)
     assert from_env is not None and from_env.hide == {"tool_results"}
-    combined = from_environment(Redaction(hide=["tool_arguments"]))
+    code = Redaction(hide=["tool_arguments"])
+    combined = from_environment(code)
     assert combined is not None and combined.hide == {"tool_arguments", "tool_results"}
+    assert code.hide == {"tool_arguments"}  # the caller's rules are left as they were
     monkeypatch.delenv("EMET_HIDE_TOOL_RESULTS")
     assert from_environment(None) is None
+
+
+@pytest.mark.parametrize("value", ["enabled", "ture", "y", "maybe"])
+def test_a_hiding_variable_that_is_not_true_or_false_raises(value: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EMET_HIDE_TOOL_RESULTS", value)
+    with pytest.raises(ValueError, match="EMET_HIDE_TOOL_RESULTS must be true or false"):
+        from_environment(None)
+
+
+def test_an_unknown_hiding_variable_is_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("EMET_HIDE_TOOL_RESULT", "true")
+    assert from_environment(None) is None
+    assert "EMET_HIDE_TOOL_RESULT" in caplog.text
 
 
 def test_hidden_retrieval_documents_and_memory_records_keep_a_valid_shape() -> None:
@@ -294,3 +390,114 @@ def test_fields_leave_text_that_is_not_a_json_object_as_text(result: str) -> Non
         Redaction(fields=["account_number"]),
     )
     assert envelope["spans"][1]["payload"]["result"] == result
+
+
+def tool_span(result: Any, **extra: Any) -> Any:
+    return span(
+        2,
+        1,
+        "tool",
+        op(
+            "execute_tool",
+            **{
+                "gen_ai.tool.name": "crm_lookup",
+                "gen_ai.tool.call.arguments": "{}",
+                "gen_ai.tool.call.result": result,
+                **extra,
+            },
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        json.dumps(["Notes:\nAcme renewed\n4111111111111111\n+14155552671", "Société Générale"]),
+        json.dumps(["Notes:\nAcme renewed\n4111111111111111\n+14155552671", "Société Générale"], ensure_ascii=False),
+    ],
+)
+def test_rules_see_through_json_escapes_in_list_results(result: str) -> None:
+    redaction = Redaction(terms={"acme": ["Acme"], "sg": ["Société Générale"]}, pii=["credit_card", "phone"], key=KEY)
+    envelope = build_envelope(turn_of(span(1, None, "agent", op("invoke_agent")), tool_span(result)), (), redaction)
+    sent = json.dumps(envelope, ensure_ascii=False)
+    for leaked in ("Acme", "4111", "4155552671", "Soci", "\\u00e9"):
+        assert leaked not in sent
+    assert json.loads(envelope["spans"][1]["payload"]["result"])[0].startswith("Notes:\nClient_")
+
+
+def test_a_json_result_no_rule_touches_is_sent_byte_for_byte() -> None:
+    result = '[{"spend": 0.10, "cpm": 1E3}]'
+    envelope = build_envelope(
+        turn_of(span(1, None, "agent", op("invoke_agent")), tool_span(result)), (), Redaction(pii=["email"])
+    )
+    assert envelope["spans"][1]["payload"]["result"] == result
+
+
+def test_numbers_are_masked_only_when_a_rule_matches_all_of_them() -> None:
+    arguments = json.dumps({"account": 12345678, "card": 4111111111111111, "spend": 48210})
+    redaction = Redaction(patterns={"acct": r"\b\d{8}\b"}, pii=["credit_card"], key=KEY)
+    envelope = build_envelope(
+        turn_of(
+            span(1, None, "agent", op("invoke_agent")), tool_span("{}", **{"gen_ai.tool.call.arguments": arguments})
+        ),
+        (),
+        redaction,
+    )
+    assert envelope["spans"][1]["payload"]["arguments"] == {
+        "account": "[REDACTED:acct]",
+        "card": "[REDACTED:credit_card]",
+        "spend": 48210,
+    }
+
+
+def failing_tool(**rules: Any) -> dict[str, Any]:
+    return build_envelope(load_turn(read("pydantic_ai_failed_tool", "spans")), (), Redaction(**rules))
+
+
+@pytest.mark.parametrize(
+    "rules", [{"hide_tools": ["broken"]}, {"hide": ["tool_results"]}, {"hide": ["tool_arguments"]}]
+)
+def test_a_hidden_tools_error_message_is_hidden_and_its_type_kept(rules: dict[str, Any]) -> None:
+    envelope = failing_tool(**rules)
+    [tool] = [s for s in envelope["spans"] if s["kind"] == "tool"]
+    assert tool["error_message"] == "[HIDDEN:tool_error]"
+    assert tool["error_type"]
+    assert "postgres" not in json.dumps(envelope)
+
+
+def test_a_visible_tools_error_message_is_still_sent() -> None:
+    [tool] = [s for s in failing_tool(pii=["email"])["spans"] if s["kind"] == "tool"]
+    assert "postgres" in tool["error_message"]
+
+
+def test_ids_and_resource_go_through_the_same_rules() -> None:
+    redaction = Redaction(terms={"acme": ["Acme"]}, pii=["email"], key=KEY)
+    acme = str(redaction.placeholder("acme"))
+    root = span(1, None, "agent", op("invoke_agent", **{"session.id": "bob@example.com acme-session-1"}))
+    envelope = build_envelope(CapturedTurn(TurnInfo(1, "t", "acme-thread-42", None), (root,)), (), redaction)
+    assert envelope["session_ref"] == f"[REDACTED:email] {acme}-session-1"
+    assert envelope["conversation_id"].startswith(f"{acme}-thread-42")
+    assert "acme" not in json.dumps(envelope).lower()
+
+
+def test_hiding_user_messages_hides_the_retrieval_query_and_old_message_shapes() -> None:
+    messages = json.dumps([{"role": "user", "content": "USERSECRET"}, {"role": "tool", "content": "TOOLSECRET"}])
+    envelope = build_envelope(
+        turn_of(
+            span(1, None, "agent", op("invoke_agent")),
+            span(2, 1, "search", op("retrieval", **{"gen_ai.retrieval.query.text": "my SECRET question"})),
+            span(3, 1, "chat", op("chat", **{"gen_ai.input.messages": messages})),
+        ),
+        (),
+        Redaction(hide=["user_messages", "tool_results"]),
+    )
+    sent = json.dumps(envelope)
+    for leaked in ("USERSECRET", "TOOLSECRET", "SECRET question"):
+        assert leaked not in sent
+    assert envelope["spans"][1]["payload"]["query"] == "[HIDDEN:user_message]"
+
+
+def test_the_manifest_counts_the_user() -> None:
+    envelope = tool_turn(Redaction(pii=["email"]))
+    assert envelope["enduser_ref"] == "[REDACTED:email]"
+    assert envelope["spans"][0]["attributes"]["emet.masking"]["counts"]["email"] >= 1
