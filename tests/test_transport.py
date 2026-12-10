@@ -384,3 +384,10 @@ def test_resolve_endpoint_refuses_what_check_endpoint_refuses() -> None:
         resolve_endpoint(None, "https://staging.emet.so")
     with pytest.raises(ValueError):
         resolve_endpoint("", None)
+
+
+@pytest.mark.parametrize(("kind", "expected"), [("model", True), ("tool", False), ("retrieval", False)])
+def test_a_turn_is_flagged_when_it_has_nothing_to_check_the_answer_against(kind: str, expected: bool) -> None:
+    turn = envelope(2)
+    turn["spans"][1]["kind"] = kind
+    assert FakeEmet([accepted(2)]).sender().send(turn)["no_evidence"] is expected

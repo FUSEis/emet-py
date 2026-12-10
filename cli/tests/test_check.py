@@ -123,6 +123,14 @@ def test_every_outcome_says_what_happened_and_the_fix(app: Path, fields: dict[st
     assert fix in report["last"]["fix"]
 
 
+def test_a_turn_without_evidence_is_captured_but_says_what_it_cannot_do(app: Path) -> None:
+    deliver(app, no_evidence=True)
+    code, report = check(app, last=True, now=NOW)
+    assert code == 0
+    assert "no tool or retrieval spans" in report["last"]["what"]
+    assert "retrieval span" in report["last"]["fix"]
+
+
 def test_no_spans_names_streaming_as_a_cause(app: Path) -> None:
     deliver(app, status="skipped", reason="no_spans")
     _, report = check(app, last=True, now=NOW)

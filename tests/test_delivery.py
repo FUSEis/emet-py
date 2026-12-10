@@ -27,6 +27,7 @@ def test_every_result_has_the_same_keys() -> None:
         "unattributed",
         "late",
         "late_after_retry",
+        "no_evidence",
         "gaps",
     }
     assert set(new_result("sent")) == keys

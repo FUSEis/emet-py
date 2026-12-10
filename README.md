@@ -60,6 +60,28 @@ async def chat_stream(body: ChatIn, user=Depends(current_user)):
     return StreamingResponse(answer())
 ```
 
+### Send context from the prompt as evidence
+
+Emet checks an answer against tool results and retrieved documents. A turn with only model spans is checked against the user's messages alone, and the delivery result has `no_evidence` set. If your agent gets its context in the prompt, open a retrieval span inside `turn()` with that context as documents:
+
+```python
+import json
+from opentelemetry import trace
+
+tracer = trace.get_tracer("my-app")
+
+with emet_sdk.turn(tenant_ref=user.team_external_id, conversation_id=thread.id, user=user.email):
+    with tracer.start_as_current_span(
+        "retrieval",
+        attributes={
+            "gen_ai.operation.name": "retrieval",
+            "gen_ai.retrieval.documents": json.dumps([{"id": "policy-12", "content": policy_text}]),
+        },
+    ):
+        pass
+    result = await agent.run(body.message)
+```
+
 ### Read the report back
 
 Emet checks each turn after it arrives. To act on the result in your app, keep what `turn()` gives you and ask for the report once the block has closed:

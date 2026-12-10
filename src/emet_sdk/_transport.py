@@ -17,6 +17,8 @@ from urllib.parse import urlsplit
 from emet_sdk._delivery import GAP_KEYS, DeliveryResult, new_result
 from emet_sdk._version import VERSION
 
+EVIDENCE_KINDS = ("tool", "retrieval")
+
 DEFAULT_ENDPOINT = "https://app.emet.so"
 # Set by `emet-cli login --endpoint` for an Emet on this machine
 ENDPOINT_VARIABLE = "EMET_ENDPOINT"
@@ -156,6 +158,7 @@ class Sender:
             for s in envelope["spans"]
         }
         result = new_result("sent", trace_id=envelope["trace_id"])
+        result["no_evidence"] = not any(s.get("kind") in EVIDENCE_KINDS for s in envelope["spans"])
         for index, batch in enumerate(batches):
             outcome = self._send_batch(batch)
             if outcome.body is None:

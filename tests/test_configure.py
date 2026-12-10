@@ -13,7 +13,7 @@ from opentelemetry.util._once import Once
 
 import emet_sdk
 from emet_sdk import _configure, _transport, _turn, _worker
-from emet_sdk._delivery import DeliveryResult
+from emet_sdk._delivery import DeliveryResult, captured
 from emet_sdk._report import ReportResult
 from emet_sdk._transport import Reply
 
@@ -30,6 +30,7 @@ def fresh_globals(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         _configure._reports = None
         _configure._said_off = False
         _configure._said_bad_provider = False
+        _configure._said_no_evidence = False
         _turn._listeners.clear()
 
     monkeypatch.setenv("EMET_APPLICATION_KEY", KEY)
@@ -605,3 +606,32 @@ def test_a_bad_hiding_variable_turns_emet_off_without_raising(
     emet_sdk.configure()
     assert _configure._processor is None  # pyright: ignore[reportPrivateUsage]
     assert "Emet is off: EMET_HIDE_USER must be true or false" in caplog.text
+
+
+def test_a_turn_without_evidence_warns_once(posts: list[dict[str, Any]], caplog: pytest.LogCaptureFixture) -> None:
+    results: list[DeliveryResult] = []
+    emet_sdk.configure(on_delivery=results.append)
+    with caplog.at_level(logging.WARNING, logger="emet_sdk"):
+        chat_turn()
+        chat_turn()
+        assert emet_sdk.flush(5)
+    assert [r["no_evidence"] for r in results] == [True, True]
+    assert caplog.text.count("messages alone") == 1
+    assert captured(results[0])
+
+
+def test_a_turn_with_a_retrieval_span_is_not_flagged(
+    posts: list[dict[str, Any]], caplog: pytest.LogCaptureFixture
+) -> None:
+    results: list[DeliveryResult] = []
+    emet_sdk.configure(on_delivery=results.append)
+    tracer = trace.get_tracer("test")
+    with caplog.at_level(logging.WARNING, logger="emet_sdk"):
+        with (
+            emet_sdk.turn("team", "thread-1"),
+            tracer.start_as_current_span("retrieval", attributes={"gen_ai.operation.name": "retrieval"}),
+        ):
+            pass
+        assert emet_sdk.flush(5)
+    assert [r["no_evidence"] for r in results] == [False]
+    assert "retrieval span" not in caplog.text

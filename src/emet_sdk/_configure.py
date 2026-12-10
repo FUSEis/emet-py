@@ -26,6 +26,11 @@ from emet_sdk._worker import Worker
 logger = logging.getLogger("emet_sdk")
 
 KEY_VARIABLE = "EMET_APPLICATION_KEY"
+NO_EVIDENCE_MESSAGE = (
+    "This turn had no tool or retrieval span, so Emet checks its answer against the user's messages alone. "
+    "To check it against context that lives in the prompt, send that context as a retrieval span inside turn(): "
+    "see 'Send context from the prompt as evidence' in the README."
+)
 OFF_MESSAGE = f"Emet is off: {KEY_VARIABLE} is not set. Create a key for your Application in Emet and set it."
 EXIT_FLUSH_SECONDS = 5.0
 
@@ -36,6 +41,7 @@ _reports: Reports | None = None
 _said_off = False
 _said_bad_endpoint = False
 _said_bad_provider = False
+_said_no_evidence = False
 
 
 class _Pipeline:
@@ -98,6 +104,10 @@ class _Pipeline:
             result["late"] or result["late_after_retry"],
             json.dumps(result["gaps"], sort_keys=True),
         )
+        global _said_no_evidence
+        if result["no_evidence"] and not _said_no_evidence:
+            _said_no_evidence = True
+            logger.warning(NO_EVIDENCE_MESSAGE)
         if outcome != self._last_outcome:
             self._last_outcome = outcome
             self._log(result)
