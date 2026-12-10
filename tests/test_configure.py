@@ -616,7 +616,7 @@ def test_a_turn_without_evidence_warns_once(posts: list[dict[str, Any]], caplog:
         chat_turn()
         assert emet_sdk.flush(5)
     assert [r["no_evidence"] for r in results] == [True, True]
-    assert caplog.text.count("messages alone") == 1
+    assert caplog.text.count("cannot check") == 1
     assert captured(results[0])
 
 

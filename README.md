@@ -62,7 +62,7 @@ async def chat_stream(body: ChatIn, user=Depends(current_user)):
 
 ### Send context from the prompt as evidence
 
-Emet checks an answer against tool results and retrieved documents. A turn with only model spans is checked against the user's messages alone, and the delivery result has `no_evidence` set. If your agent gets its context in the prompt, open a retrieval span inside `turn()` with that context as documents:
+Emet checks an answer against tool results and retrieved documents. A turn with only model spans is delivered but cannot be checked, and the delivery result has `no_evidence` set. If your agent gets its context in the prompt, open a retrieval span inside `turn()` with that context as documents:
 
 ```python
 import json

@@ -27,7 +27,7 @@ logger = logging.getLogger("emet_sdk")
 
 KEY_VARIABLE = "EMET_APPLICATION_KEY"
 NO_EVIDENCE_MESSAGE = (
-    "This turn had no tool or retrieval span, so Emet checks its answer against the user's messages alone. "
+    "This turn had no tool or retrieval span, so Emet cannot check its answer. "
     "To check it against context that lives in the prompt, send that context as a retrieval span inside turn(): "
     "see 'Send context from the prompt as evidence' in the README."
 )

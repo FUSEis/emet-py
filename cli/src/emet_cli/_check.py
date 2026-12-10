@@ -231,7 +231,7 @@ def _explain(result: dict[str, Any], trace: str, endpoint: str = "") -> tuple[st
         taken = f"Captured: Emet took all of {trace} ({result.get('accepted', 0)} spans)."
         if result.get("no_evidence"):
             return (
-                f"{taken} It had no tool or retrieval spans, so Emet checks it against the user's messages alone.",
+                f"{taken} It had no tool or retrieval spans, so there was nothing to check it against.",
                 "Send context that lives in the prompt as a retrieval span; see the SDK README.",
             )
         return taken, ""
