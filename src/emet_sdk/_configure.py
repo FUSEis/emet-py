@@ -53,7 +53,6 @@ class _Pipeline:
         self._reports = reports
         self._endpoint = endpoint
         self._redaction = redaction
-        # The masking key is never sent, whatever a string holds
         masking_key = redaction.key.decode("utf-8", "replace") if redaction is not None and redaction.key else ""
         self._secrets = (key, masking_key) if masking_key else (key,)
         self._service_name = service_name
@@ -150,7 +149,6 @@ def configure(
     try:
         redaction = from_environment(redaction)
     except ValueError as error:
-        # A bad EMET_HIDE_* value turns Emet off: it never sends what it meant to hide, and never stops the app
         logger.error("Emet is off: %s", error)
         return
     with _lock:

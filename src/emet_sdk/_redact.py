@@ -145,8 +145,6 @@ class Scrubber:
         if isinstance(value, list):
             return [self(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
         if isinstance(value, str) and self.redaction is not None:
-            # A tool result often arrives as a JSON string. Its escapes (\n, \u00e9) hide names from the rules
-            # and its keys are fields, so masking runs on the decoded value; unchanged text is sent as it came
             decoded = _json_container(value)
             if decoded is not None:
                 masked = self(decoded)
@@ -154,7 +152,6 @@ class Scrubber:
                     return json.dumps(masked, ensure_ascii=False)
         number = isinstance(value, int) and not isinstance(value, bool)
         if self.redaction is not None and (number or (isinstance(value, float) and math.isfinite(value))):
-            # A number can be an account or card number; it is masked only when rules replace every digit
             digits = str(value)
             counts: dict[str, int] = {}
             masked = self.redaction.text(digits, counts)
@@ -171,7 +168,6 @@ class Scrubber:
             self.counts[name] = self.counts.get(name, 0) + 1
 
 
-# What masking writes in place of a value, so the digits of a placeholder are not taken for the number's own
 _PLACEHOLDERS = re.compile(r"\[REDACTED:[^\]]*\]|" + re.escape(PLACEHOLDER_PREFIX) + r"[0-9a-f]+")
 
 

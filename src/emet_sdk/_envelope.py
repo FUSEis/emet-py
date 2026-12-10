@@ -106,7 +106,6 @@ def build_envelope(
     ended_at = _time(max(_end(s) for s in candidates))
     scrub = Scrubber(secrets, redaction)
     hidden_calls = _hidden_calls(candidates, redaction)
-    # A hidden tool's exception propagates through its ancestors, often wrapped, so their messages are hidden too
     hidden_errors: set[str] = set()
     for hidden in candidates:
         if _error_message(hidden) and _hides_tool_data(
@@ -142,7 +141,6 @@ def build_envelope(
             entry["parent_span_id"] = candidate_parent(span) or root_id
         out.append(entry)
     _mark_final_output(out, {_span_id(s): _end(s) for s in candidates})
-    # Every top-level string goes through the same rules, before the counts are read
     enduser = _enduser(info.user, redaction, scrub)
     conversation_id = _masked_id(info.conversation_id, redaction, scrub, CONVERSATION_ID_MAX)
     if redaction is None:
@@ -150,7 +148,7 @@ def build_envelope(
         if service_name:
             resource["service.name"] = Scrubber(secrets).text(service_name)
     else:
-        # Masked whole, then cut, so a name across the 255-character cut is still masked
+        # Mask before clipping, so a name across the cut is still masked
         resource = _resource(root, scrub.text)
         if service_name:
             resource["service.name"] = scrub.text(service_name)[:255]
@@ -255,7 +253,6 @@ def _hidden_calls(spans: Sequence[ReadableSpan], redaction: Redaction | None) ->
                 for part in message.get("parts", []):
                     if part.get("type") == "tool_call" and part.get("name") in redaction.hide_tools and part.get("id"):
                         calls.add(str(part["id"]))
-                # The OpenAI shape: tool_calls[].function.name, answered by a message with tool_call_id
                 for call in message.get("tool_calls") or []:
                     function = call.get("function") if isinstance(call, dict) else None
                     if isinstance(function, dict) and function.get("name") in redaction.hide_tools and call.get("id"):
@@ -449,7 +446,6 @@ def _payload(
         prefix = "gen_ai.retrieval." if kind == "retrieval" else "gen_ai.memory."
         query = attrs.get(f"{prefix}query.text")
         if isinstance(query, str):
-            # The query is usually what the user typed
             if redaction is not None and redaction.hides("user_messages"):
                 query = HIDE_PLACEHOLDERS["user_messages"]
                 _count_hidden(scrub, "user_messages")
@@ -473,7 +469,6 @@ def _hide_messages(
 ) -> None:
     """Hides the copies of tool calls, tool results and the user's text that travel inside model messages."""
     for message in messages:
-        # Messages in the older {"role", "content"} shape carry the same data outside parts
         role = message.get("role")
         if message.get("content"):
             if role == "user" and redaction.hides("user_messages"):
@@ -486,7 +481,6 @@ def _hide_messages(
             ):
                 message["content"] = HIDE_PLACEHOLDERS["tool_results"]
                 _count_hidden(scrub, "tool_results")
-        # The OpenAI shape keeps a call's arguments under tool_calls[].function, or function_call in older ones
         legacy = message.get("function_call")
         for call in [*(message.get("tool_calls") or []), *([{"function": legacy}] if legacy else [])]:
             function = call.get("function") if isinstance(call, dict) else None

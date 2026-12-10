@@ -17,7 +17,6 @@ MIN_KEY_BYTES = 32
 PLACEHOLDER_PREFIX = "Client_"
 MANIFEST_VERSION = 1
 
-# What hide= can withhold. "user" drops the user passed to turn(); "user_messages" the text the user typed
 HIDE_CATEGORIES = ("tool_arguments", "tool_results", "retrieval_documents", "user_messages", "user")
 HIDE_PLACEHOLDERS = {
     "tool_arguments": "[HIDDEN:tool_arguments]",
@@ -31,11 +30,9 @@ _FALSE = ("", "0", "false", "no", "off")
 
 logger = logging.getLogger("emet_sdk")
 
-# A JSON or repr escape such as \n before a value is a boundary, though its n is a letter
 _ESCAPED = r"(?<=\\[nrtbf])"
 EMAIL = re.compile(r"(?<![\w.%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}(?!\w)")
 CARD = re.compile(r"(?:(?<![\w.,\-])|" + _ESCAPED + r")\d(?:[ \-]?\d){12,18}(?![\w%]|[.,\-]\d)")
-# Brand prefixes and lengths, so a long id or timestamp that passes Luhn by chance is not a card
 _CARD_BRANDS = (
     (r"4", (13, 16, 19)),
     (r"5[1-5]|2(?:2[2-9][1-9]|2[3-9]\d|[3-6]\d\d|7[01]\d|720)", (16,)),
@@ -44,7 +41,7 @@ _CARD_BRANDS = (
     (r"6(?:011|5|4[4-9])", (16, 19)),
     (r"35(?:2[89]|[3-8]\d)", (16, 19)),
     (r"62", (16, 17, 18, 19)),
-    (r"5[06-8]|6\d", (16, 19)),  # Maestro; shorter ones are caught when written in groups of four
+    (r"5[06-8]|6\d", (16, 19)),  # Maestro
     (r"220[0-4]", (16, 17, 18, 19)),  # Mir
     (r"60|65|8[12]", (16,)),  # RuPay
 )
@@ -56,10 +53,7 @@ PHONE = re.compile(
     r"(?![\w%]|[.,\-]\d)"
 )
 DATE = re.compile(r"\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}/\d{2,4}")
-# Signed figures grouped by , or . in thousands, such as +1,204,550 or +1.204.550, are growth, not phones
 _SIGNED_FIGURE = re.compile(r"\+\d{1,3}(?:([.,])\d{3})(?:\1\d{3})*")
-# What may sit between the words of an alias: Acme Corp, acme-corp, acme_corp, acme.corp, acme%20corp.
-# A dot counts only inside a token, so "Target. Media" across a sentence break is two words, not one name
 _GAP = r"(?:[ \t\-_]|%20|\.(?=\w))+"
 _GAP_TEXT = re.compile(r"(?:[\s\-_.]|%20)+")
 
@@ -79,7 +73,6 @@ def _card(match: re.Match[str]) -> bool:
         return False
     if not _luhn(digits):
         return False
-    # Written in groups of four, any brand length is a card; a bare run needs the brand's own length
     grouped = re.fullmatch(r"\d{4}([ \-])\d{4}\1\d{4}\1\d{1,7}", text) is not None
     return any(re.match(prefix, digits) and (grouped or len(digits) in lengths) for prefix, lengths in _CARD_BRANDS)
 
@@ -92,17 +85,15 @@ def _phone(match: re.Match[str]) -> bool:
     if text.startswith("+"):
         if _SIGNED_FIGURE.fullmatch(text) or re.search(r"\.\d{5,}", text):
             return False
-        # +250 000 000 is growth; a phone grouped in threes, +34 612 345 678, is longer
         if re.fullmatch(r"\+\d{1,3}(?: \d{3})+", text) and len(digits) <= 10:
             return False
-        # Unseparated, only the E.164 length; +12345678 impressions is a figure
         if not re.search(r"[ .\-()]", text):
             return 11 <= len(digits) <= 15
         return 8 <= len(digits) <= 15
     return 10 <= len(digits) <= 11
 
 
-# Checked in this order; a card number is also a run of digit groups
+# Order matters: a card number is also a phone-shaped run of digits
 Accept = Callable[[re.Match[str]], bool]
 PII_PATTERNS: dict[str, tuple[re.Pattern[str], Accept]] = {
     "email": (EMAIL, lambda _match: True),
@@ -159,7 +150,6 @@ class Redaction:
                 "Keep it secret: anyone holding it can test guesses against the placeholders."
             )
         owners: dict[str, str] = {}
-        # Folded aliases whose every spelling has accents: text must keep them, so alias Rosé leaves "rose" alone
         accented: dict[str, set[str]] = {}
         plain: set[str] = set()
         for name, aliases in terms.items():
@@ -186,19 +176,13 @@ class Redaction:
                 else:
                     accented.setdefault(alias, set()).add(strict)
         self._accented = {alias: forms for alias, forms in accented.items() if alias not in plain}
-        # Matched on folded text, so case, accents and Unicode forms all match. Longest first, so "Acme Corp" wins
-        # over "Acme". Words may be joined by space, -, _, %20 or a dot inside a token; a trailing dot is not
-        # part of the match, so "Initech Co." still matches before a space
         alternatives = sorted(self._placeholders, key=len, reverse=True)
         body = "|".join(
-            # A digit at either end of an alias is a word edge too, so 3M leaves 13M alone
             ("(?<!\\d)" if alias[0].isdigit() else "")
             + _GAP.join(re.escape(word) for word in alias.split())
             + ("(?!\\d)" if alias[-1].isdigit() else "")
             for alias in alternatives
         )
-        # A name is a whole word: letters around it make another word, but digits, _ - . / @ : separate,
-        # so acme_spend, Acme2026, acme-prod and ops@acme.example all mask the name and keep the rest
         self._terms = re.compile(rf"(?:(?<![^\W\d_])|{_ESCAPED})(?P<term>{body})(?![^\W\d_])")
 
     @property
@@ -248,7 +232,6 @@ class Redaction:
         for match in self._terms.finditer(folded) if self._terms else ():
             start, end = match.span("term")
             if index is not None:
-                # Back to the original text, with any combining accents after the last letter
                 start, end = index[start], index[end - 1] + 1
                 while end < len(text) and unicodedata.combining(text[end]):
                     end += 1
@@ -281,7 +264,6 @@ class Redaction:
         if self._terms is not None:
             manifest["placeholder_prefix"] = PLACEHOLDER_PREFIX
         if self.mask is not None:
-            # The mask function runs after this is written; Emet only learns that it ran
             manifest["mask"] = True
         return manifest
 
