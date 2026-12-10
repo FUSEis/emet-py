@@ -166,6 +166,7 @@ def test_reveal_puts_the_display_names_back() -> None:
         ({"terms": {"a": ["Shared"], "b": ["shared"]}, "key": KEY}, "belongs to both"),
         ({"hide": ["everything"]}, "Unknown hide"),
         ({"pii": ["ssn"]}, "Unknown pii"),
+        ({"pii": ["phone"]}, "Unknown pii"),
         ({"patterns": {"bad": "("}}, "does not compile"),
     ],
 )
@@ -191,7 +192,7 @@ def test_a_single_string_where_a_list_belongs_raises(rules: dict[str, Any]) -> N
 
 
 def test_a_generator_of_rules_is_read_once() -> None:
-    assert Redaction(pii=(name for name in ["phone", "email"])).pii == ("email", "phone")
+    assert Redaction(hide=(name for name in ["user", "tool_results"])).hide == {"user", "tool_results"}
 
 
 def test_the_key_can_come_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -202,40 +203,8 @@ def test_the_key_can_come_from_the_environment(monkeypatch: pytest.MonkeyPatch) 
 # Personal data patterns
 
 
-@pytest.mark.parametrize(
-    ("text", "expected"),
-    [
-        ("mail ada@acme.example now", "mail [REDACTED:email] now"),
-        ("card 4111 1111 1111 1111.", "card [REDACTED:credit_card]."),
-        ("card 4111-1111-1111-1111", "card [REDACTED:credit_card]"),
-        ("call +1 415 555 0100 today", "call [REDACTED:phone] today"),
-        ("call (415) 555-0100", "call [REDACTED:phone]"),
-        ("call 415-555-0100", "call [REDACTED:phone]"),
-        ("call +44 20 7946 0958", "call [REDACTED:phone]"),
-        ("call +14155552671", "call [REDACTED:phone]"),
-        ("call +33 1 23 45 67 89", "call [REDACTED:phone]"),
-        ("call +49 30 12345678", "call [REDACTED:phone]"),
-        ("call +61 2 9876 5432", "call [REDACTED:phone]"),
-        ("call +81 3-1234-5678", "call [REDACTED:phone]"),
-        ("call 1-800-555-0100", "call [REDACTED:phone]"),
-        ("call 0161-496-0000", "call [REDACTED:phone]"),
-        ("amex 378282246310005", "amex [REDACTED:credit_card]"),
-        ("mc 5555555555554444", "mc [REDACTED:credit_card]"),
-        ("call +34 612 345 678", "call [REDACTED:phone]"),
-        ("call +351 912 345 678", "call [REDACTED:phone]"),
-        ("call +48 512 345 678", "call [REDACTED:phone]"),
-        ("maestro 6759713216021178", "maestro [REDACTED:credit_card]"),
-        ("maestro 5059163975401980", "maestro [REDACTED:credit_card]"),
-        ("mir 2200718413166217", "mir [REDACTED:credit_card]"),
-        ("rupay 6083234555492034", "rupay [REDACTED:credit_card]"),
-        (
-            "escaped x\\n4111111111111111 and y\\n+14155552671",
-            "escaped x\\n[REDACTED:credit_card] and y\\n[REDACTED:phone]",
-        ),
-    ],
-)
-def test_personal_data_is_masked(text: str, expected: str) -> None:
-    assert masked(text, pii=["email", "phone", "credit_card"]) == expected
+def test_email_is_masked() -> None:
+    assert masked("mail ada@acme.example now", pii=["email"]) == "mail [REDACTED:email] now"
 
 
 @pytest.mark.parametrize(
@@ -243,28 +212,14 @@ def test_personal_data_is_masked(text: str, expected: str) -> None:
     [
         "spend 48210.55 USD",
         "impressions 1,204,550 and clicks 38,112",
-        "budget 10.000.000 EUR and 1.000.000.000",
-        "id 4111111111111112 fails Luhn",
-        "order 5550100123 has no separators",
         "on 2026-11-03 10:30 and 11/03/2026",
-        "range 2024-2025, version 1.2.3, ip 192.168.10.20",
-        "account 1234567890123",
         "ctr 2.1% cpm 4.35 roas 3.2x",
         "trace 01a17f7e-d244-7192-8444-d31616de69a6",
-        "ts 1733616000001 and ad_id 120210000000000002",
-        "cost_micros 1700000000004",
-        "years 2023 2024 2025 2026",
-        "ORD-1234-5678-9012 and order 1001-2002-3003",
-        "SKU 12-3456-7890",
-        "growth +250 000 000 impressions and +1.204.550 clicks",
-        "uuid 12345678-1234-1234-1234-123456789012",
-        "+12345678 impressions and +12500000",
-        "pi +3.14159265 and +0.12345678",
-        "at +37.7749295,-122.4194155",
+        "user@ and @handle",
     ],
 )
 def test_metrics_dates_and_ids_are_not_personal_data(text: str) -> None:
-    assert masked(text, pii=["email", "phone", "credit_card"]) == text
+    assert masked(text, pii=["email"]) == text
 
 
 def test_customer_patterns_run_first_and_are_counted() -> None:
@@ -383,6 +338,11 @@ def test_the_manifest_says_what_ran_and_never_names_a_client() -> None:
     )
 
 
+def test_the_manifest_counts_hidden_tools_that_ran_not_the_ones_configured() -> None:
+    envelope = tool_turn(Redaction(hide_tools=["get_spend", "never_called"]))
+    assert envelope["spans"][0]["attributes"]["emet.masking"]["hidden_tools"] == 1
+
+
 def test_environment_adds_hiding_and_never_removes_it(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("EMET_HIDE_TOOL_RESULTS", "true")
     monkeypatch.setenv("EMET_HIDE_USER", "no")
@@ -468,7 +428,8 @@ def tool_span(result: Any, **extra: Any) -> Any:
     ],
 )
 def test_rules_see_through_json_escapes_in_list_results(result: str) -> None:
-    redaction = Redaction(terms={"acme": ["Acme"], "sg": ["Société Générale"]}, pii=["credit_card", "phone"], key=KEY)
+    cards_and_phones = {"card": r"\d{16}", "phone": r"\+\d{11}"}
+    redaction = Redaction(terms={"acme": ["Acme"], "sg": ["Société Générale"]}, patterns=cards_and_phones, key=KEY)
     envelope = build_envelope(turn_of(span(1, None, "agent", op("invoke_agent")), tool_span(result)), (), redaction)
     sent = json.dumps(envelope, ensure_ascii=False)
     for leaked in ("Acme", "4111", "4155552671", "Soci", "\\u00e9"):
@@ -485,7 +446,7 @@ def test_rules_see_through_json_escapes_in_list_results(result: str) -> None:
     ],
 )
 def test_escapes_in_text_that_is_not_one_json_value_are_boundaries(result: str) -> None:
-    redaction = Redaction(terms={"acme": ["Acme"]}, pii=["credit_card"], key=KEY)
+    redaction = Redaction(terms={"acme": ["Acme"]}, patterns={"card": r"\d{16}"}, key=KEY)
     envelope = build_envelope(turn_of(span(1, None, "agent", op("invoke_agent")), tool_span(result)), (), redaction)
     sent = json.dumps(envelope)
     assert "Acme" not in sent and "4111" not in sent
@@ -501,7 +462,7 @@ def test_a_json_result_no_rule_touches_is_sent_byte_for_byte() -> None:
 
 def test_numbers_are_masked_only_when_a_rule_matches_all_of_them() -> None:
     arguments = json.dumps({"account": 12345678, "card": 4111111111111111, "spend": 48210, "long": 123456789})
-    redaction = Redaction(patterns={"acct": r"\b\d{8}\b"}, pii=["credit_card"], key=KEY)
+    redaction = Redaction(patterns={"acct": r"\b\d{8}\b", "card": r"^4\d{15}$"}, key=KEY)
     envelope = build_envelope(
         turn_of(
             span(1, None, "agent", op("invoke_agent")), tool_span("{}", **{"gen_ai.tool.call.arguments": arguments})
@@ -511,7 +472,7 @@ def test_numbers_are_masked_only_when_a_rule_matches_all_of_them() -> None:
     )
     assert envelope["spans"][1]["payload"]["arguments"] == {
         "account": "[REDACTED:acct]",
-        "card": "[REDACTED:credit_card]",
+        "card": "[REDACTED:card]",
         "spend": 48210,
         "long": 123456789,
     }

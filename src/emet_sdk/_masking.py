@@ -32,74 +32,9 @@ logger = logging.getLogger("emet_sdk")
 
 _ESCAPED = r"(?<=\\[nrtbf])"
 EMAIL = re.compile(r"(?<![\w.%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}(?!\w)")
-CARD = re.compile(r"(?:(?<![\w.,\-])|" + _ESCAPED + r")\d(?:[ \-]?\d){12,18}(?![\w%]|[.,\-]\d)")
-_CARD_BRANDS = (
-    (r"4", (13, 16, 19)),
-    (r"5[1-5]|2(?:2[2-9][1-9]|2[3-9]\d|[3-6]\d\d|7[01]\d|720)", (16,)),
-    (r"3[47]", (15,)),
-    (r"3(?:0[0-5]|[68])", (14, 16, 19)),
-    (r"6(?:011|5|4[4-9])", (16, 19)),
-    (r"35(?:2[89]|[3-8]\d)", (16, 19)),
-    (r"62", (16, 17, 18, 19)),
-    (r"5[06-8]|6\d", (16, 19)),  # Maestro
-    (r"220[0-4]", (16, 17, 18, 19)),  # Mir
-    (r"60|65|8[12]", (16,)),  # RuPay
-)
-PHONE = re.compile(
-    r"(?:(?<![\w+.,\-/])|" + _ESCAPED + ")"
-    r"(?:\+\d{1,3}(?:[ .\-]?\(?\d{1,4}\)?)(?:[ .\-]?\d{1,4}){1,5}"  # international, with +
-    r"|\(\d{2,4}\)[ .\-]?\d{3,4}[ .\-]?\d{3,4}"  # area code in brackets
-    r"|(?:1[ .\-])?\d{3,4}([.\-])\d{3,4}\1\d{4})"  # 415-555-0100, 0161.496.0000
-    r"(?![\w%]|[.,\-]\d)"
-)
-DATE = re.compile(r"\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}/\d{2,4}")
-_SIGNED_FIGURE = re.compile(r"\+\d{1,3}(?:([.,])\d{3})(?:\1\d{3})*")
 _GAP = r"(?:[ \t\-_]|%20|\.(?=\w))+"
 _GAP_TEXT = re.compile(r"(?:[\s\-_.]|%20)+")
-
-
-def _luhn(digits: str) -> bool:
-    total = 0
-    for index, char in enumerate(reversed(digits)):
-        value = int(char) * (2 if index % 2 else 1)
-        total += value - 9 if value > 9 else value
-    return total % 10 == 0
-
-
-def _card(match: re.Match[str]) -> bool:
-    text = match.group()
-    digits = re.sub(r"\D", "", text)
-    if len(set(re.findall(r"[ \-]", text))) > 1:
-        return False
-    if not _luhn(digits):
-        return False
-    grouped = re.fullmatch(r"\d{4}([ \-])\d{4}\1\d{4}\1\d{1,7}", text) is not None
-    return any(re.match(prefix, digits) and (grouped or len(digits) in lengths) for prefix, lengths in _CARD_BRANDS)
-
-
-def _phone(match: re.Match[str]) -> bool:
-    text = match.group()
-    digits = re.sub(r"\D", "", text)
-    if DATE.search(text):
-        return False
-    if text.startswith("+"):
-        if _SIGNED_FIGURE.fullmatch(text) or re.search(r"\.\d{5,}", text):
-            return False
-        if re.fullmatch(r"\+\d{1,3}(?: \d{3})+", text) and len(digits) <= 10:
-            return False
-        if not re.search(r"[ .\-()]", text):
-            return 11 <= len(digits) <= 15
-        return 8 <= len(digits) <= 15
-    return 10 <= len(digits) <= 11
-
-
-# Order matters: a card number is also a phone-shaped run of digits
-Accept = Callable[[re.Match[str]], bool]
-PII_PATTERNS: dict[str, tuple[re.Pattern[str], Accept]] = {
-    "email": (EMAIL, lambda _match: True),
-    "credit_card": (CARD, _card),
-    "phone": (PHONE, _phone),
-}
+PII_PATTERNS: dict[str, re.Pattern[str]] = {"email": EMAIL}
 
 
 class Redaction:
@@ -212,15 +147,8 @@ class Redaction:
             text, replaced = pattern.subn(f"[REDACTED:{name}]", text)
             _add(counts, name, replaced)
         for name in self.pii:
-            pattern, accept = PII_PATTERNS[name]
-
-            def replace(match: re.Match[str], name: str = name, accept: Accept = accept) -> str:
-                if not accept(match):
-                    return match.group()
-                _add(counts, name, 1)
-                return f"[REDACTED:{name}]"
-
-            text = pattern.sub(replace, text)
+            text, replaced = PII_PATTERNS[name].subn(f"[REDACTED:{name}]", text)
+            _add(counts, name, replaced)
         if self._terms is not None:
             text = self._swap_terms(text, counts)
         return text
@@ -251,12 +179,12 @@ class Redaction:
             return None
         return self._placeholders.get(alias, "[REDACTED:term]")
 
-    def manifest(self, counts: Mapping[str, int]) -> dict[str, Any]:
+    def manifest(self, counts: Mapping[str, int], hidden_tools: int = 0) -> dict[str, Any]:
         """What ran on this turn, for Emet to say which checks masking weakened. Never names a term."""
         manifest: dict[str, Any] = {
             "version": MANIFEST_VERSION,
             "hidden": sorted(self.hide),
-            "hidden_tools": len(self.hide_tools),
+            "hidden_tools": hidden_tools,
             "rules": sorted([*self.patterns, *self.pii, *(["term"] if self._terms else [])]),
             "fields": len(self.fields),
             "counts": dict(sorted(counts.items())),
@@ -268,15 +196,23 @@ class Redaction:
         return manifest
 
 
-def _norm(name: str) -> str:
-    """Folds case and accents the way IGNORECASE matching does, and joins the words of an alias by one space."""
-    folded = "".join(c for c in unicodedata.normalize("NFKD", name.casefold()) if not unicodedata.combining(c))
-    return " ".join(_GAP_TEXT.sub(" ", folded.replace("\u0131", "i").replace("\u2019", "'")).rstrip(".").split())
-
-
-def _fold(letter: str) -> str:
-    folded = unicodedata.normalize("NFKD", letter.casefold())
+def _fold(text: str) -> str:
+    """Folds case and accents the way IGNORECASE matching does."""
+    folded = unicodedata.normalize("NFKD", text.casefold())
     return "".join(c for c in folded if not unicodedata.combining(c)).replace("\u0131", "i").replace("\u2019", "'")
+
+
+def _words(text: str) -> str:
+    return " ".join(_GAP_TEXT.sub(" ", text).rstrip(".").split())
+
+
+def _norm(name: str) -> str:
+    return _words(_fold(name))
+
+
+def _strict(name: str) -> str:
+    """Like _norm, but keeps accents."""
+    return _words(unicodedata.normalize("NFC", name.casefold()).replace("\u2019", "'"))
 
 
 _FOLDS: dict[str, str] = {}
@@ -289,12 +225,6 @@ def _folded(text: str) -> tuple[str, list[int] | None]:
     pieces = [_FOLDS.get(c) or _FOLDS.setdefault(c, _fold(c)) if not c.isascii() else c.lower() for c in text]
     index = [position for position, piece in enumerate(pieces) for _ in piece]
     return "".join(pieces), index
-
-
-def _strict(name: str) -> str:
-    """Like _norm, but keeps accents."""
-    folded = unicodedata.normalize("NFC", name.casefold()).replace("\u2019", "'")
-    return " ".join(_GAP_TEXT.sub(" ", folded).rstrip(".").split())
 
 
 def _names(value: Any, argument: str, example: str) -> tuple[str, ...]:

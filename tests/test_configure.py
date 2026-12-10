@@ -496,7 +496,11 @@ def test_redaction_masks_the_bytes_that_are_sent(posts: list[dict[str, Any]]) ->
 
 def test_every_listed_value_is_gone_from_the_bytes_that_are_sent(posts: list[dict[str, Any]]) -> None:
     redaction = emet_sdk.Redaction(
-        hide=["tool_results"], terms={"acme": ["Acme"]}, pii=["email", "credit_card"], key=MASKING_KEY
+        hide=["tool_results"],
+        terms={"acme": ["Acme"]},
+        pii=["email"],
+        patterns={"card": r"\d{4}(?: \d{4}){3}"},
+        key=MASKING_KEY,
     )
     emet_sdk.configure(redaction=redaction)
     tracer = trace.get_tracer("test")
@@ -521,7 +525,7 @@ def test_every_listed_value_is_gone_from_the_bytes_that_are_sent(posts: list[dic
     sent = json.dumps(post["batch"])
     for leaked in ("Acme", "acme", "ada@", "4111", MASKING_KEY):
         assert leaked not in sent
-    assert "[HIDDEN:tool_result]" in sent and "[REDACTED:credit_card]" in sent and "[REDACTED:email]" in sent
+    assert "[HIDDEN:tool_result]" in sent and "[REDACTED:card]" in sent and "[REDACTED:email]" in sent
     # The answer is masked, not hidden: its numbers stay for Emet to check
     assert "48210.55" in sent and str(redaction.placeholder("acme")) in sent
 
