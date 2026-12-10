@@ -475,3 +475,133 @@ def test_report_refuses_to_wait_on_the_sdks_own_thread(emet: dict[str, Any]) -> 
     assert emet_sdk.flush(5)
     assert seen == [("emet-sdk", ReportResult("unavailable", "sdk_thread"))]
     assert emet["reads"] == []
+
+
+MASKING_KEY = "m" * 32
+
+
+def test_redaction_masks_the_bytes_that_are_sent(posts: list[dict[str, Any]]) -> None:
+    redaction = emet_sdk.Redaction(terms={"acme": ["Acme"]}, pii=["email"], key=MASKING_KEY)
+    emet_sdk.configure(redaction=redaction)
+    chat_turn(f"Acme asked, write to ada@acme.example, key {MASKING_KEY}")
+    assert emet_sdk.flush(5)
+    [post] = posts
+    sent = json.dumps(post["batch"])
+    for leaked in ("Acme", "ada@", MASKING_KEY):
+        assert leaked not in sent
+    assert str(redaction.placeholder("acme")) in sent
+    [root] = [s for s in post["batch"]["spans"] if s["kind"] == "turn"]
+    assert root["attributes"]["emet.masking"]["rules"] == ["email", "term"]
+
+
+def test_every_listed_value_is_gone_from_the_bytes_that_are_sent(posts: list[dict[str, Any]]) -> None:
+    redaction = emet_sdk.Redaction(
+        hide=["tool_results"],
+        terms={"acme": ["Acme"]},
+        pii=["email"],
+        patterns={"card": r"\d{4}(?: \d{4}){3}"},
+        key=MASKING_KEY,
+    )
+    emet_sdk.configure(redaction=redaction)
+    tracer = trace.get_tracer("test")
+    question = json.dumps([{"role": "user", "parts": [{"type": "text", "content": "Acme card 4111 1111 1111 1111?"}]}])
+    answer = json.dumps(
+        [{"role": "assistant", "parts": [{"type": "text", "content": "Acme spent 48210.55, ada@acme.example"}]}]
+    )
+    tool = {
+        "gen_ai.operation.name": "execute_tool",
+        "gen_ai.tool.name": "get_spend",
+        "gen_ai.tool.call.arguments": "{}",
+        "gen_ai.tool.call.result": json.dumps({"client": "Acme", "spend": 48210.55}),
+    }
+    chat = {"gen_ai.operation.name": "chat", "gen_ai.input.messages": question, "gen_ai.output.messages": answer}
+    with emet_sdk.turn("team", "acme-thread-1", user="ada@acme.example"):
+        with tracer.start_as_current_span("execute_tool get_spend", attributes=tool):
+            pass
+        with tracer.start_as_current_span("chat", attributes=chat):
+            pass
+    assert emet_sdk.flush(5)
+    [post] = posts
+    sent = json.dumps(post["batch"])
+    for leaked in ("Acme", "acme", "ada@", "4111", MASKING_KEY):
+        assert leaked not in sent
+    assert "[HIDDEN:tool_result]" in sent and "[REDACTED:card]" in sent and "[REDACTED:email]" in sent
+    # The answer is masked, not hidden: its numbers stay for Emet to check
+    assert "48210.55" in sent and str(redaction.placeholder("acme")) in sent
+
+
+def test_a_failing_mask_skips_the_turn_and_never_sends_it(
+    posts: list[dict[str, Any]], caplog: pytest.LogCaptureFixture
+) -> None:
+    def broken(envelope: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError("client data in the message")
+
+    results: list[DeliveryResult] = []
+    emet_sdk.configure(on_delivery=results.append, redaction=emet_sdk.Redaction(mask=broken))
+    chat_turn()
+    assert emet_sdk.flush(5)
+    assert posts == []
+    assert [(r["status"], r["reason"]) for r in results] == [("skipped", "mask_failed")]
+    # Only the exception type is logged; its message may hold the data being masked
+    assert "RuntimeError" in caplog.text and "client data" not in caplog.text
+
+
+def test_a_mask_that_returns_nothing_skips_the_turn(posts: list[dict[str, Any]]) -> None:
+    results: list[DeliveryResult] = []
+    emet_sdk.configure(on_delivery=results.append, redaction=emet_sdk.Redaction(mask=lambda envelope: None))  # pyright: ignore[reportArgumentType]
+    chat_turn()
+    assert emet_sdk.flush(5)
+    assert (posts, [r["reason"] for r in results]) == ([], ["mask_failed"])
+
+
+def test_a_mask_that_drops_envelope_fields_skips_the_turn(posts: list[dict[str, Any]]) -> None:
+    results: list[DeliveryResult] = []
+    redaction = emet_sdk.Redaction(mask=lambda envelope: {"spans": envelope["spans"]})
+    emet_sdk.configure(on_delivery=results.append, redaction=redaction)
+    chat_turn()
+    assert emet_sdk.flush(5)
+    assert (posts, [r["reason"] for r in results]) == ([], ["mask_failed"])
+
+
+def test_a_masked_service_name_is_counted_and_the_mask_is_reported(posts: list[dict[str, Any]]) -> None:
+    redaction = emet_sdk.Redaction(terms={"acme": ["Acme"]}, mask=lambda envelope: envelope, key=MASKING_KEY)
+    emet_sdk.configure(service_name="acme-reports", redaction=redaction)
+    chat_turn()
+    assert emet_sdk.flush(5)
+    batch = posts[0]["batch"]
+    assert batch["resource"]["service.name"] == f"{redaction.placeholder('acme')}-reports"
+    [root] = [s for s in batch["spans"] if s["kind"] == "turn"]
+    assert root["attributes"]["emet.masking"]["counts"]["term"] >= 1
+    assert root["attributes"]["emet.masking"]["mask"] is True
+
+
+def test_mask_sees_the_turn_after_every_rule_and_its_result_is_sent(posts: list[dict[str, Any]]) -> None:
+    seen: list[str] = []
+
+    def mask(envelope: dict[str, Any]) -> dict[str, Any]:
+        seen.append(json.dumps(envelope))
+        envelope["enduser_ref"] = "someone"
+        return envelope
+
+    emet_sdk.configure(redaction=emet_sdk.Redaction(pii=["email"], mask=mask))
+    chat_turn("ada@acme.example")
+    assert emet_sdk.flush(5)
+    assert "ada@" not in seen[0]
+    assert posts[0]["batch"]["enduser_ref"] == "someone"
+
+
+def test_emet_hide_variables_apply_without_code(monkeypatch: pytest.MonkeyPatch, posts: list[dict[str, Any]]) -> None:
+    monkeypatch.setenv("EMET_HIDE_USER_MESSAGES", "true")
+    emet_sdk.configure()
+    chat_turn("a client secret question")
+    assert emet_sdk.flush(5)
+    assert "a client secret question" not in json.dumps(posts[0]["batch"])
+
+
+def test_a_bad_hiding_variable_turns_emet_off_without_raising(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("EMET_HIDE_USER", "enabled")
+    emet_sdk.configure()
+    assert _configure._processor is None  # pyright: ignore[reportPrivateUsage]
+    assert "Emet is off: EMET_HIDE_USER must be true or false" in caplog.text

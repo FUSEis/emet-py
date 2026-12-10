@@ -5,16 +5,19 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import StatusCode
 
+from emet_sdk._hiding import Hiding, count
 from emet_sdk._ids import CONVERSATION_ID_MAX, SPAN_ID_MAX, TRACE_ID_MAX, bounded, identifier
+from emet_sdk._masking import HIDDEN_TOOL_ERROR, HIDE_PLACEHOLDERS, Redaction
 from emet_sdk._processor import CapturedTurn
 from emet_sdk._redact import Scrubber, clean_text, media_descriptor
 from emet_sdk._version import VERSION
@@ -65,7 +68,12 @@ class TurnSkipped(Exception):
         self.reason = reason
 
 
-def build_envelope(captured: CapturedTurn, secrets: tuple[str, ...] = ()) -> dict[str, Any]:
+def build_envelope(
+    captured: CapturedTurn,
+    secrets: tuple[str, ...] = (),
+    redaction: Redaction | None = None,
+    service_name: str | None = None,
+) -> dict[str, Any]:
     """Returns the envelope for one turn, or raises TurnSkipped when it has nothing Emet can take."""
     info = captured.info
     if captured.skipped:
@@ -97,7 +105,15 @@ def build_envelope(captured: CapturedTurn, secrets: tuple[str, ...] = ()) -> dic
     root = tops[0]
     started_at = _time(min(s.start_time or 0 for s in candidates))
     ended_at = _time(max(_end(s) for s in candidates))
-    scrub = Scrubber(secrets)
+    scrub = Scrubber(secrets, redaction)
+    hiding = _hiding(candidates, redaction)
+    hidden_errors: set[str] = set()
+    for hidden in candidates:
+        if _error_message(hidden) and _hides_tool_data(hidden, hiding):
+            ancestor = _span_id(hidden)
+            while ancestor:
+                hidden_errors.add(ancestor)
+                ancestor = parents.get(ancestor, "")
     out: list[dict[str, Any]] = []
     if _attrs(root).get(OPERATION) in TURN_OPERATIONS:
         root_id = _span_id(root)
@@ -116,7 +132,7 @@ def build_envelope(captured: CapturedTurn, secrets: tuple[str, ...] = ()) -> dic
             }
         )
     for span in candidates:
-        entry = _span(span, scrub)
+        entry = _span(span, scrub, hiding, _span_id(span) in hidden_errors)
         if entry["span_id"] == root_id:
             entry.update(kind="turn", started_at=started_at, ended_at=ended_at)
             entry.pop("payload", None)
@@ -124,24 +140,44 @@ def build_envelope(captured: CapturedTurn, secrets: tuple[str, ...] = ()) -> dic
             entry["parent_span_id"] = candidate_parent(span) or root_id
         out.append(entry)
     _mark_final_output(out, {_span_id(s): _end(s) for s in candidates})
+    enduser = _enduser(info.user, redaction, scrub)
+    conversation_id = _masked_id(info.conversation_id, redaction, scrub, CONVERSATION_ID_MAX)
+    if redaction is None:
+        resource = Scrubber(secrets)(_resource(root))
+        if service_name:
+            resource["service.name"] = Scrubber(secrets).text(service_name)
+    else:
+        # Mask before clipping, so a name across the cut is still masked
+        resource = _resource(root, scrub.text)
+        if service_name:
+            resource["service.name"] = scrub.text(service_name)[:255]
+    session = _attrs(root).get("session.id")
+    session_ref = ""
+    if isinstance(session, str) and session:
+        session_ref = Scrubber(secrets).text(bounded(session, 255))
+        masked_session = scrub.text(session) if redaction is not None else session
+        if redaction is not None and masked_session != session:
+            session_ref = f"{bounded(masked_session, 255 - 17)}:{_raw_digest(session, redaction, scrub)}"
     if scrub.redactions:
         out[0].setdefault("attributes", {})["emet.redactions"] = scrub.redactions
+    if redaction is not None:
+        hidden_tools = len(hiding.tools) if hiding else 0
+        out[0].setdefault("attributes", {})["emet.masking"] = redaction.manifest(scrub.counts, hidden_tools)
 
     trace_id = identifier(f"{root.context.trace_id:032x}-{root_id}" if root.context else root_id, TRACE_ID_MAX)
     envelope: dict[str, Any] = {
         "tenant_ref": info.tenant_ref,
-        "conversation_id": identifier(info.conversation_id, CONVERSATION_ID_MAX),
+        "conversation_id": conversation_id,
         "trace_id": trace_id,
-        "enduser_ref": info.user if info.user and len(info.user) <= 255 else "",
+        "enduser_ref": enduser,
         "ingestion_mode": "sdk",
         "semconv_version": SEMCONV_VERSION,
-        "resource": Scrubber(secrets)(_resource(root)),
+        "resource": resource,
         "spans": out,
         "end": True,
     }
-    session = _attrs(root).get("session.id")
-    if isinstance(session, str) and session:
-        envelope["session_ref"] = Scrubber(secrets).text(bounded(session, 255))
+    if session_ref:
+        envelope["session_ref"] = session_ref
     return envelope
 
 
@@ -176,7 +212,51 @@ def _tokens(value: Any) -> int | None:
     return min(value, MAX_TOKENS)
 
 
-def _span(span: ReadableSpan, scrub: Scrubber) -> dict[str, Any]:
+def _masked_id(raw: str, redaction: Redaction | None, scrub: Scrubber, limit: int) -> str:
+    """An id after masking. When a rule changed it, a keyed digest of the raw id keeps distinct ids distinct.
+
+    The digest is keyed with the masking key, or else the application key, so it cannot be reversed by guessing.
+    """
+    if redaction is None:
+        return identifier(raw, limit)
+    masked = scrub.text(raw)
+    if masked == raw:
+        return identifier(raw, limit)
+    return identifier(f"{masked[: limit - 17]}:{_raw_digest(raw, redaction, scrub)}", limit)
+
+
+def _raw_digest(raw: str, redaction: Redaction, scrub: Scrubber) -> str:
+    key = redaction.key or (scrub.secrets[0].encode("utf-8") if scrub.secrets else b"")
+    return hmac.new(key, raw.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+
+
+def _enduser(user: str | None, redaction: Redaction | None, scrub: Scrubber) -> str:
+    if not user or (redaction is not None and redaction.hides("user")):
+        return ""
+    if redaction is not None:
+        user = scrub.text(user)
+    return user if len(user) <= 255 else ""
+
+
+def _hiding(spans: Sequence[ReadableSpan], redaction: Redaction | None) -> Hiding | None:
+    if redaction is None:
+        return None
+    hiding = Hiding(redaction)
+    if redaction.hide_tools:
+        for span in spans:
+            attrs = _attrs(span)
+            hiding.see_tool(attrs.get("gen_ai.tool.name"), attrs.get("gen_ai.tool.call.id"))
+            for attribute in ("gen_ai.input.messages", "gen_ai.output.messages"):
+                hiding.see_messages(_messages(_decode(attrs.get(attribute))) or [])
+    return hiding
+
+
+def _span(
+    span: ReadableSpan,
+    scrub: Scrubber,
+    hiding: Hiding | None = None,
+    hide_error: bool = False,
+) -> dict[str, Any]:
     attrs = _attrs(span)
     operation = str(attrs[OPERATION])
     kind = OPERATION_KINDS.get(operation, "unknown")
@@ -211,29 +291,48 @@ def _span(span: ReadableSpan, scrub: Scrubber) -> dict[str, Any]:
         reasons = attrs.get("gen_ai.response.finish_reasons")
         if isinstance(reasons, Sequence) and reasons and isinstance(reasons[0], str):
             entry["finish_reason"] = scrub.text(reasons[0])[:32]
-    entry.update(_error(span, scrub))
+    entry.update(_error(span, scrub, hide_error))
     attributes = _attributes(attrs, scrub)
     if attributes:
         entry["attributes"] = attributes
-    payload = _payload(kind, attrs, scrub)
+    payload = _payload(kind, attrs, scrub, hiding)
     if payload:
         entry["payload"] = payload
     return entry
 
 
-def _error(span: ReadableSpan, scrub: Scrubber) -> dict[str, str]:
+def _hides_tool_data(span: ReadableSpan, hiding: Hiding | None) -> bool:
+    attrs = _attrs(span)
+    if hiding is None or OPERATION_KINDS.get(str(attrs.get(OPERATION))) != "tool":
+        return False
+    return hiding.tool_data(attrs.get("gen_ai.tool.name"), attrs.get("gen_ai.tool.call.id"))
+
+
+def _exception(span: ReadableSpan) -> Mapping[str, Any]:
+    event = next((e for e in span.events if e.name == "exception"), None)
+    return (event.attributes or {}) if event else {}
+
+
+def _error_message(span: ReadableSpan) -> str:
+    if span.status.status_code is not StatusCode.ERROR:
+        return ""
+    message = _text(_exception(span).get("exception.message") or span.status.description, 10000)
+    # The stack trace is never sent: it names files and local variables
+    return message.split("Traceback (most recent call last)")[0].rstrip()
+
+
+def _error(span: ReadableSpan, scrub: Scrubber, hide_message: bool = False) -> dict[str, str]:
     if span.status.status_code is not StatusCode.ERROR:
         return {}
-    event = next((e for e in span.events if e.name == "exception"), None)
-    event_attrs: Mapping[str, Any] = (event.attributes or {}) if event else {}
-    error_type = _text(event_attrs.get("exception.type") or _attrs(span).get("error.type"), 64)
-    # The stack trace is never sent: it names files and local variables
-    message = _text(event_attrs.get("exception.message") or span.status.description, 10000)
-    message = message.split("Traceback (most recent call last)")[0].rstrip()
+    error_type = _text(_exception(span).get("exception.type") or _attrs(span).get("error.type"), 64)
+    message = _error_message(span)
     result = {}
     if error_type:
         result["error_type"] = scrub.text(error_type)
-    if message:
+    if message and hide_message:
+        result["error_message"] = HIDDEN_TOOL_ERROR
+        count(scrub.counts, "tool_error")
+    elif message:
         result["error_message"] = scrub.text(message)
     return result
 
@@ -285,12 +384,26 @@ def _object_or_string(value: Any) -> Any:
     return json.dumps(value, ensure_ascii=False, default=str)
 
 
-def _payload(kind: str, attrs: Mapping[str, Any], scrub: Scrubber) -> dict[str, Any]:
+def _payload(
+    kind: str,
+    attrs: Mapping[str, Any],
+    scrub: Scrubber,
+    hiding: Hiding | None = None,
+) -> dict[str, Any]:
+    redaction = hiding.redaction if hiding else None
     payload: dict[str, Any] = {}
     if kind == "tool":
-        for key, attribute in (("arguments", "gen_ai.tool.call.arguments"), ("result", "gen_ai.tool.call.result")):
+        whole_tool = hiding is not None and hiding.tool(attrs.get("gen_ai.tool.name"), attrs.get("gen_ai.tool.call.id"))
+        for key, attribute, category in (
+            ("arguments", "gen_ai.tool.call.arguments", "tool_arguments"),
+            ("result", "gen_ai.tool.call.result", "tool_results"),
+        ):
             if attribute in attrs:
-                payload[key] = _object_or_string(attrs[attribute])
+                if whole_tool or (redaction is not None and redaction.hides(category)):
+                    payload[key] = HIDE_PLACEHOLDERS[category]
+                    count(scrub.counts, category)
+                else:
+                    payload[key] = _object_or_string(attrs[attribute])
     elif kind == "model":
         system_texts: list[str] = []
         for key, attribute in (
@@ -300,6 +413,8 @@ def _payload(kind: str, attrs: Mapping[str, Any], scrub: Scrubber) -> dict[str, 
             messages = _messages(_decode(attrs.get(attribute)))
             if messages is None:
                 continue
+            if hiding is not None:
+                hiding.messages(messages, scrub.counts)
             if key == "input_messages":
                 system_texts += [t for m in messages if m.get("role") == "system" for t in _part_texts(m.get("parts"))]
                 messages = [m for m in messages if m.get("role") != "system"]
@@ -315,9 +430,16 @@ def _payload(kind: str, attrs: Mapping[str, Any], scrub: Scrubber) -> dict[str, 
         prefix = "gen_ai.retrieval." if kind == "retrieval" else "gen_ai.memory."
         query = attrs.get(f"{prefix}query.text")
         if isinstance(query, str):
+            if redaction is not None and redaction.hides("user_messages"):
+                query = HIDE_PLACEHOLDERS["user_messages"]
+                count(scrub.counts, "user_messages")
             payload["query"] = query
         items = _decode(attrs.get(f"{prefix}documents" if kind == "retrieval" else f"{prefix}records"))
         if isinstance(items, list):
+            if redaction is not None and redaction.hides("retrieval_documents"):
+                placeholder = HIDE_PLACEHOLDERS["retrieval_documents"]
+                items = [placeholder] if kind == "retrieval" else [{"content": placeholder}]
+                count(scrub.counts, "retrieval_documents")
             payload["documents" if kind == "retrieval" else "records"] = items
     return scrub(payload)
 
@@ -389,10 +511,10 @@ def _mark_final_output(spans: list[dict[str, Any]], ends: dict[str, int]) -> Non
         last["is_final_output"] = True
 
 
-def _resource(span: ReadableSpan) -> dict[str, Any]:
+def _resource(span: ReadableSpan, mask: Callable[[str], str] | None = None) -> dict[str, Any]:
     attrs = span.resource.attributes
     resource: dict[str, Any] = {
-        key: str(attrs[key])[:255]
+        key: (mask(str(attrs[key])) if mask else str(attrs[key]))[:255]
         for key in ("service.name", "service.version", "deployment.environment.name")
         if isinstance(attrs.get(key), str) and attrs[key]
     }

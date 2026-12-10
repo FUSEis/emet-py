@@ -16,8 +16,8 @@ from opentelemetry.sdk.trace import TracerProvider
 from emet_sdk import _turn
 from emet_sdk._delivery import DeliveryResult, captured, new_result
 from emet_sdk._envelope import TurnSkipped, build_envelope
+from emet_sdk._masking import Redaction, from_environment
 from emet_sdk._processor import CapturedTurn, EmetSpanProcessor
-from emet_sdk._redact import Scrubber
 from emet_sdk._report import ReportResult, Reports
 from emet_sdk._transport import DEFAULT_ENDPOINT, ENDPOINT_VARIABLE, Sender, resolve_endpoint
 from emet_sdk._turn import TurnInfo
@@ -47,11 +47,14 @@ class _Pipeline:
         key: str,
         service_name: str | None,
         on_delivery: Callable[[DeliveryResult], None] | None,
+        redaction: Redaction | None = None,
     ) -> None:
         self._sender = sender
         self._reports = reports
         self._endpoint = endpoint
-        self._secrets = (key,)
+        self._redaction = redaction
+        masking_key = redaction.key.decode("utf-8", "replace") if redaction is not None and redaction.key else ""
+        self._secrets = (key, masking_key) if masking_key else (key,)
         self._service_name = service_name
         self._on_delivery = on_delivery
         self._last_outcome: tuple[object, ...] | None = None
@@ -67,11 +70,23 @@ class _Pipeline:
 
     def _send(self, turn: CapturedTurn) -> DeliveryResult:
         try:
-            envelope = build_envelope(turn, self._secrets)
+            envelope = build_envelope(turn, self._secrets, self._redaction, self._service_name)
         except TurnSkipped as skipped:
             return new_result("skipped", skipped.reason)
-        if self._service_name:
-            envelope["resource"]["service.name"] = Scrubber(self._secrets).text(self._service_name)
+        if self._redaction is not None and self._redaction.mask is not None:
+            try:
+                masked = self._redaction.mask(envelope)
+            except Exception as error:  # noqa: BLE001  (never send the unmasked turn)
+                logger.warning("Emet's mask function raised %s; the turn was not sent", type(error).__name__)
+                return new_result("skipped", "mask_failed")
+            if (
+                not isinstance(masked, dict)  # pyright: ignore[reportUnnecessaryIsInstance]
+                or not isinstance(masked.get("spans"), list)
+                or not set(envelope) <= set(masked)  # pyright: ignore[reportUnknownArgumentType]
+            ):
+                logger.warning("Emet's mask function did not return the envelope; the turn was not sent")
+                return new_result("skipped", "mask_failed")
+            envelope = masked
         return self._sender.send(envelope)
 
     def deliver(self, result: DeliveryResult) -> None:
@@ -115,6 +130,7 @@ def configure(
     service_name: str | None = None,
     on_delivery: Callable[[DeliveryResult], None] | None = None,
     endpoint: str | None = None,
+    redaction: Redaction | None = None,
 ) -> None:
     """Adds Emet to the global TracerProvider, creating an SDK provider when the app has none.
 
@@ -124,10 +140,17 @@ def configure(
 
     service_name names the app in Emet. on_delivery receives each turn's delivery result on Emet's own thread.
     endpoint is for testing against Emet on this machine; without it, EMET_ENDPOINT is used, then production.
+    redaction masks what leaves the process, on top of the secret redaction every turn gets; the EMET_HIDE_*
+    variables can add hiding to it. A turn its mask function fails on is skipped, never sent unmasked.
     """
     global _processor, _worker, _reports, _said_off, _said_bad_endpoint, _said_bad_provider
     # An explicit bad endpoint raises here, before anything is installed
     origin, source = resolve_endpoint(endpoint, None) if endpoint is not None else (DEFAULT_ENDPOINT, "")
+    try:
+        redaction = from_environment(redaction)
+    except ValueError as error:
+        logger.error("Emet is off: %s", error)
+        return
     with _lock:
         if _processor is not None:
             return
@@ -166,7 +189,7 @@ def configure(
                 )
             return
         reports = Reports(origin, key)
-        pipeline = _Pipeline(Sender(origin, key), reports, origin, key, service_name, on_delivery)
+        pipeline = _Pipeline(Sender(origin, key), reports, origin, key, service_name, on_delivery, redaction)
         worker = Worker(pipeline.handle, pipeline.deliver)
 
         def submit(turn: CapturedTurn) -> None:
