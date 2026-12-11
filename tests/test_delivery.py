@@ -11,7 +11,7 @@ from emet_sdk._delivery import captured, new_result
 
 
 def test_every_result_has_the_same_keys() -> None:
-    # emet-cli reads these; a change here is a schema_version bump
+    # emet-cli reads these with .get: adding one is fine, removing or renaming one is a schema_version bump
     keys = {
         "schema_version",
         "written_at",
@@ -27,6 +27,7 @@ def test_every_result_has_the_same_keys() -> None:
         "unattributed",
         "late",
         "late_after_retry",
+        "no_evidence",
         "gaps",
     }
     assert set(new_result("sent")) == keys

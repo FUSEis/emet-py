@@ -32,7 +32,7 @@ Use `uvx emet-cli@0.1.3` for every command below, so the CLI and the SDK it inst
 6. **Check the setup.** Run `uvx emet-cli@0.1.3 check --json` and fix every finding whose `ok` is false. Only the last-turn finding may stay open at this point.
 7. **One real turn.** Start the app from this folder, in the background. If you cannot, because a sandbox blocks the network or the app logs "Emet is off", ask the developer to start it in their own terminal. Ask them to send one harmless question through the app, and to tell you when it has answered.
 8. **Confirm and report.** Run `uvx emet-cli@0.1.3 check --last --json`. Tell the developer, in a few lines:
-   - whether the turn was **captured**, with the trace id; or what went wrong, and the fix `check` gave;
+   - whether the turn was **captured**, with the trace id; or what went wrong, and the fix `check` gave. If `check` says Emet cannot check the conversation, say so plainly and show its fix: the turn arrived, but its answers will not be checked;
    - the three values you wired, and that `tenant_ref` must match the External ID of the Team this user's work belongs to in Emet;
    - where to see the run in Emet, under AI usage. "Captured" comes only from `check --last`; the list in Emet shows that the run arrived.
 

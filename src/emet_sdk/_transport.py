@@ -163,6 +163,7 @@ class Sender:
                 result["batches_not_sent"] = len(batches) - index
                 break
             body = outcome.body
+            last = index == len(batches) - 1
             result["batches_sent"] += 1
             result["accepted"] += _int(body.get("accepted"))
             result["trace"] = result["trace"] or _str(body.get("trace"))
@@ -170,8 +171,10 @@ class Sender:
             result["unattributed"] = result["unattributed"] or body.get("unattributed") is True
             if body.get("late") is True:
                 # The first attempt at the last batch most likely sealed the trace itself
-                last = index == len(batches) - 1
                 result["late_after_retry" if last and outcome.retried else "late"] = True
+            if last:
+                # Emet counts every batch stored so far, so the last answer covers the turn
+                result["no_evidence"] = body.get("no_evidence") is True
             gaps = _dict(body.get("gaps"))
             for key in GAP_KEYS:
                 ids = gaps.get(key)

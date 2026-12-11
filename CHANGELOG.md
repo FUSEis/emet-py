@@ -12,9 +12,12 @@ All notable changes to this project are documented here. The format follows [Kee
 - `report()` and `areport()` read Emet's report on a turn back into your app. Keep what the block gives you, `with emet_sdk.turn(...) as sent`, and call `emet_sdk.report(sent, timeout=30)` once the block has closed, or pass the `trace` of a delivery result. The call waits as long as Emet asks between reads and stops at your timeout. A timeout of 0 never waits, so use it with a trace id and give a turn you just sent a few seconds.
 - The result is a `ReportResult`. `flagged` says whether Emet disputed a claim, and `document` is the report as Emet returned it: the answer, its status, and every claim with its verdict and where it sits in the answer. Without a report, `status` says why: `not_ready`, `not_assessed`, `failed`, `not_found`, `refused`, `rate_limited`, `not_sent` or `unavailable`.
 - Reading a report never raises into your app. A network or server error is a result like any other.
+- Delivery results carry `no_evidence`, as Emet reports it: true when the turn's conversation has no tool result or retrieved document, so Emet cannot check its answers. The SDK logs it with the turn's other problems, and `emet-cli check --last` names both fixes. `captured()` is unchanged. An Emet that does not report it leaves it false.
+- The README shows how to send context that lives in the prompt as a retrieval span.
 
 ### Fixed
 
+- A span opened inside `turn()` before the agent, such as a retrieval span, no longer takes the agent's place as the turn: the agent span stays the root, with its `session.id`.
 - `turn()` accepts an integer or UUID `tenant_ref`, `conversation_id` or `user`, in its type hints and at runtime. 0.1.3 treated any value that was not a string as empty and skipped the turn, so an app passing `thread.id` from its database sent nothing.
 - Any other type, such as a whole model object, `True`, bytes or an integer past Python's digit limit, still counts as missing: the turn is skipped as `missing_turn_value` and never sent under a made-up id. A `user` of another type is left out, and the turn is still sent.
 - An `IntEnum` id is sent as its number, on every Python version.

@@ -37,6 +37,7 @@ def new_result(status: str, reason: str = "", trace_id: str = "") -> DeliveryRes
         "unattributed": False,
         "late": False,
         "late_after_retry": False,
+        "no_evidence": False,
         "gaps": {key: [] for key in GAP_KEYS},
     }
 

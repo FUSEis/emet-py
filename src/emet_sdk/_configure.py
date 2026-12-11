@@ -26,6 +26,11 @@ from emet_sdk._worker import Worker
 logger = logging.getLogger("emet_sdk")
 
 KEY_VARIABLE = "EMET_APPLICATION_KEY"
+NO_EVIDENCE = (
+    "its conversation has no tool result or retrieved document, so Emet cannot check it. If the agent calls tools, "
+    "check they emit execute_tool spans; if its context is in the prompt, send it as a retrieval span: "
+    "https://github.com/FUSEis/emet-py#send-context-from-the-prompt-as-evidence"
+)
 OFF_MESSAGE = f"Emet is off: {KEY_VARIABLE} is not set. Create a key for your Application in Emet and set it."
 EXIT_FLUSH_SECONDS = 5.0
 
@@ -97,6 +102,7 @@ class _Pipeline:
             result["unattributed"],
             result["late"] or result["late_after_retry"],
             json.dumps(result["gaps"], sort_keys=True),
+            result["no_evidence"],
         )
         if outcome != self._last_outcome:
             self._last_outcome = outcome
@@ -114,13 +120,14 @@ class _Pipeline:
         elif result["status"] == "stopped":
             detail = f"{reason} ({result['code']})" if result["code"] else reason
             logger.warning("Emet stopped sending turn %s: %s", trace_id, detail)
-        elif captured(result):
+        elif captured(result) and not result["no_evidence"]:
             logger.info("Emet captured turn %s. It shows under AI usage: %s/ai-usage", trace_id, self._endpoint)
         else:
             problems = [
                 *(["tenant_ref matched no Team"] if result["unattributed"] else []),
                 *(["it arrived after the trace closed"] if result["late"] or result["late_after_retry"] else []),
                 *(f"{key}: {', '.join(names)}" for key, names in result["gaps"].items() if names),
+                *([NO_EVIDENCE] if result["no_evidence"] else []),
             ]
             logger.warning("Emet received turn %s, but %s", trace_id, "; ".join(problems))
 

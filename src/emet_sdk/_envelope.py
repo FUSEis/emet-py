@@ -102,7 +102,8 @@ def build_envelope(
         return parent
 
     tops = [s for s in candidates if not candidate_parent(s)]
-    root = tops[0]
+    # A span opened before the agent, such as a retrieval, must not take the turn's place
+    root = next((s for s in tops if _attrs(s).get(OPERATION) in TURN_OPERATIONS), tops[0])
     started_at = _time(min(s.start_time or 0 for s in candidates))
     ended_at = _time(max(_end(s) for s in candidates))
     scrub = Scrubber(secrets, redaction)
@@ -158,11 +159,12 @@ def build_envelope(
         masked_session = scrub.text(session) if redaction is not None else session
         if redaction is not None and masked_session != session:
             session_ref = f"{bounded(masked_session, 255 - 17)}:{_raw_digest(session, redaction, scrub)}"
+    turn_entry = next(entry for entry in out if entry["span_id"] == root_id)
     if scrub.redactions:
-        out[0].setdefault("attributes", {})["emet.redactions"] = scrub.redactions
+        turn_entry.setdefault("attributes", {})["emet.redactions"] = scrub.redactions
     if redaction is not None:
         hidden_tools = len(hiding.tools) if hiding else 0
-        out[0].setdefault("attributes", {})["emet.masking"] = redaction.manifest(scrub.counts, hidden_tools)
+        turn_entry.setdefault("attributes", {})["emet.masking"] = redaction.manifest(scrub.counts, hidden_tools)
 
     trace_id = identifier(f"{root.context.trace_id:032x}-{root_id}" if root.context else root_id, TRACE_ID_MAX)
     envelope: dict[str, Any] = {

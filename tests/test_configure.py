@@ -13,7 +13,7 @@ from opentelemetry.util._once import Once
 
 import emet_sdk
 from emet_sdk import _configure, _transport, _turn, _worker
-from emet_sdk._delivery import DeliveryResult
+from emet_sdk._delivery import DeliveryResult, captured
 from emet_sdk._report import ReportResult
 from emet_sdk._transport import Reply
 
@@ -605,3 +605,23 @@ def test_a_bad_hiding_variable_turns_emet_off_without_raising(
     emet_sdk.configure()
     assert _configure._processor is None  # pyright: ignore[reportPrivateUsage]
     assert "Emet is off: EMET_HIDE_USER must be true or false" in caplog.text
+
+
+def test_a_conversation_without_evidence_is_logged_with_both_fixes(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def post(url: str, headers: dict[str, str], body: bytes, timeout: float) -> Reply:
+        answer = {"accepted": len(json.loads(body)["spans"]), "gaps": {}, "no_evidence": True}
+        return Reply(202, {}, json.dumps(answer).encode())
+
+    monkeypatch.setattr(_transport, "urllib_post", post)
+    results: list[DeliveryResult] = []
+    emet_sdk.configure(on_delivery=results.append)
+    with caplog.at_level(logging.WARNING, logger="emet_sdk"):
+        chat_turn()
+        chat_turn()
+        assert emet_sdk.flush(5)
+    assert [(r["no_evidence"], captured(r)) for r in results] == [(True, True), (True, True)]
+    # Logged when the outcome changes, like any other problem
+    assert caplog.text.count("cannot check it") == 1
+    assert "execute_tool" in caplog.text and "retrieval span" in caplog.text
