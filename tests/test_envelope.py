@@ -196,6 +196,26 @@ def test_several_agent_runs_fold_into_one_turn() -> None:
     assert first["ended_at"] == second["ended_at"]
 
 
+def test_a_retrieval_opened_before_the_agent_leaves_the_agent_as_the_turn() -> None:
+    documents = json.dumps([{"id": "policy", "content": "Refunds within 30 days. sk-ant-" + "ab12" * 6}])
+    envelope = build_envelope(
+        turn_of(
+            span(1, None, "retrieval", op("retrieval", **{"gen_ai.retrieval.documents": documents}), start=0, end=1),
+            span(2, None, "invoke_agent", op("invoke_agent", **{"session.id": "s-1"}), start=2, end=9),
+            span(3, 2, "chat", op("chat"), start=3, end=8),
+        )
+    )
+    assert envelope is not None
+    spans = by_name(envelope)
+    agent, retrieval = spans["invoke_agent"], spans["retrieval"]
+    assert envelope["session_ref"] == "s-1"
+    assert envelope["trace_id"].endswith(f"-{agent['span_id']}")
+    assert (agent["kind"], retrieval["kind"], retrieval["parent_span_id"]) == ("turn", "retrieval", agent["span_id"])
+    assert retrieval["payload"]["documents"][0]["id"] == "policy"
+    assert agent["attributes"]["emet.redactions"] == 1
+    assert "emet.redactions" not in retrieval.get("attributes", {})
+
+
 def test_a_turn_with_no_genai_span_builds_nothing() -> None:
     with pytest.raises(TurnSkipped, match="no_genai_spans"):
         build_envelope(turn_of(span(1, None, "POST /chat")))

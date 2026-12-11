@@ -41,7 +41,7 @@ The mapping is pinned by fixtures: spans recorded from real Pydantic AI runs, an
 
 ## The delivery result
 
-`_delivery.py` gives every turn one result with a fixed set of keys: `sent`, `stopped` or `skipped`, the reason, the trace and conversation, counts, and the gaps Emet reported, named by tool. It defines **captured**: sent whole, attributed to a Team, on time, with no gaps. `emet-cli check --last` reads it from the file `write_delivery_file()` saves. The result never holds the key, the tenant, the user or any content.
+`_delivery.py` gives every turn one result with a fixed set of keys: `sent`, `stopped` or `skipped`, the reason, the trace and conversation, counts, `no_evidence`, and the gaps Emet reported, named by tool. Every judgement in it comes from Emet's answers, so the SDK keeps no copy of Emet's rules; `no_evidence` is read from the last batch's answer, which counts the whole turn. It defines **captured**: sent whole, attributed to a Team, on time, with no gaps. Adding a key is not a `schema_version` bump, since readers use `.get`; removing, renaming or changing the meaning of one is. `emet-cli check --last` reads it from the file `write_delivery_file()` saves. The result never holds the key, the tenant, the user or any content.
 
 ## Reading a report back
 

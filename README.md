@@ -62,7 +62,7 @@ async def chat_stream(body: ChatIn, user=Depends(current_user)):
 
 ### Send context from the prompt as evidence
 
-Emet checks an answer against tool results and retrieved documents. A turn with only model spans is delivered but cannot be checked, and the delivery result has `no_evidence` set. If your agent gets its context in the prompt, open a retrieval span inside `turn()` with that context as documents:
+Emet checks an answer against the tool results and retrieved documents in its conversation, never against the prompt. When a conversation has none, Emet still takes the turn but cannot check it: the delivery result has `no_evidence` set and the SDK logs a warning. If your agent's tools are instrumented, that is all it needs. If its context sits in the prompt instead, send that context as a retrieval span inside `turn()`:
 
 ```python
 import json
@@ -81,6 +81,8 @@ with emet_sdk.turn(tenant_ref=user.team_external_id, conversation_id=thread.id, 
         pass
     result = await agent.run(body.message)
 ```
+
+The span carries the documents and needs no body. They are sent as text, unlike the system prompt, and your masking rules apply to them; `hide=["retrieval_documents"]` withholds them, and then the turn cannot be checked either.
 
 ### Read the report back
 
@@ -149,7 +151,7 @@ To read a report later, from a job or another request, store the `trace` of the 
 Emet needs the content of a turn to check it: the user's question, each model call's messages, and each tool call's arguments and result. Before anything leaves the process:
 
 - **Secrets are redacted** from every string: keys and tokens of common providers (OpenAI, Anthropic, AWS, GitHub, GitLab, Slack, Stripe, Google, npm), bearer tokens, JWTs, passwords in URLs, assignments such as `DB_PASSWORD=...`, values under keys such as `password` or `api_key`, and your Emet key itself. Redaction is best effort; tell us about a pattern it misses.
-- **The system prompt** travels as a SHA-256 hash, never as text.
+- **The system prompt** travels as a SHA-256 hash, never as text. Context you send as a retrieval span is sent as text.
 - **Images and files** sent inline are replaced by their type, size and digest.
 - **Errors** carry their message, never the stack trace.
 - **Span attributes** are limited to an allowlist of GenAI fields; framework dumps such as Pydantic AI's message history are dropped.
@@ -177,7 +179,7 @@ emet_sdk.configure(
 )
 ```
 
-- **`hide`** withholds `tool_arguments`, `tool_results`, `retrieval_documents`, `user_messages` (what the user typed) or `user` (the user passed to `turn()`). Each value becomes a placeholder such as `[HIDDEN:tool_result]`, in the tool's own span and in every copy inside the model's messages, so the turn shows the evidence was withheld on purpose. A hidden tool's error message is replaced by `[HIDDEN:tool_error]`, because it often quotes the arguments, and hiding `user_messages` also hides a retrieval or memory query. Documents your app pastes into the prompt itself are part of the model's messages, not a retrieval span, so `retrieval_documents` does not reach them: use `terms`, `patterns` or `pii` for those. Claims that rest on hidden evidence cannot be checked.
+- **`hide`** withholds `tool_arguments`, `tool_results`, `retrieval_documents`, `user_messages` (what the user typed) or `user` (the user passed to `turn()`). Each value becomes a placeholder such as `[HIDDEN:tool_result]`, in the tool's own span and in every copy inside the model's messages, so the turn shows the evidence was withheld on purpose. A hidden tool's error message is replaced by `[HIDDEN:tool_error]`, because it often quotes the arguments, and hiding `user_messages` also hides a retrieval or memory query. Documents your app pastes into the prompt itself are part of the model's messages, so `retrieval_documents` reaches only the copy you send as a retrieval span: use `terms`, `patterns` or `pii` for the rest. Claims that rest on hidden evidence cannot be checked.
 - **`hide_tools`** does the same for every call to the tools you name, and leaves other tools alone.
 - **`terms`** gives each client its own stable placeholder, such as `Client_3f9a02c1d4e5`, so Emet can still tell when an answer gives one client's number to another. Matching ignores case, and an alias without accents also matches the accented spelling (`Nestle` matches `Nestlé`, but an alias `Rosé` leaves the word `rose` alone). A name is a whole word: `Acmeco` is left alone, while `acme_spend`, `Acme2026`, `acme-prod`, `ops@acme.example` and `Acme/Globex` have each name replaced and the rest kept. The words of an alias may be joined by spaces, `-`, `_`, `.` or `%20` within one token, never across a sentence break. Placeholders are keyed with a secret of at least 32 bytes, passed as `key=` or set in `EMET_REDACTION_KEY`, so they stay the same across turns and processes. Keep the key secret: with a short client list, anyone holding it could test guesses. `redaction.reveal(text)` puts the real names back into text that comes from Emet, such as a report's answer.
 - **`patterns`** and **`pii`** replace matches with `[REDACTED:<name>]`. `pii` has one built-in pattern, `email`. Phone numbers, card numbers and people's names take too many forms for one pattern to catch them without also masking metrics and ids: match your own formats with `patterns`, or call a detector such as [Presidio](https://github.com/microsoft/presidio) from `mask`. Numbers stored as JSON numbers are masked only when the rules replace every digit.
@@ -205,7 +207,7 @@ A security team can switch on hiding without a code change: `EMET_HIDE_TOOL_ARGU
 | `EMET_HIDE_*` | Hiding a security team can add without a code change; see above. |
 | `EMET_ENDPOINT` | A localhost address to send to instead of production, for testing against Emet on your machine. `emet-cli login --endpoint` sets it. A value outside production and localhost turns Emet off, with one log line. |
 
-**The delivery result** reports each turn as `sent`, `stopped` or `skipped`, with the reason, the trace and conversation ids, span and batch counts, whether the turn matched a Team (`unattributed`) or arrived after Emet closed it (`late`), and any tools Emet found missing arguments or results. A turn is **captured** when it was sent whole, attributed, on time and with no gaps. The result never holds the key, the tenant, the user or any content.
+**The delivery result** reports each turn as `sent`, `stopped` or `skipped`, with the reason, the trace and conversation ids, span and batch counts, whether the turn matched a Team (`unattributed`) or arrived after Emet closed it (`late`), whether its conversation has anything to check the answer against (`no_evidence`), and any tools Emet found missing arguments or results. A turn is **captured** when it was sent whole, attributed, on time and with no gaps; `no_evidence` does not change that. The result never holds the key, the tenant, the user or any content.
 
 ## Compatibility
 

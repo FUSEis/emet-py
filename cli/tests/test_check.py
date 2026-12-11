@@ -123,12 +123,14 @@ def test_every_outcome_says_what_happened_and_the_fix(app: Path, fields: dict[st
     assert fix in report["last"]["fix"]
 
 
-def test_a_turn_without_evidence_is_captured_but_says_what_it_cannot_do(app: Path) -> None:
-    deliver(app, no_evidence=True)
+@pytest.mark.parametrize("other", [{}, {"unattributed": True}])
+def test_a_conversation_without_evidence_names_both_fixes(app: Path, other: dict[str, Any]) -> None:
+    deliver(app, no_evidence=True, **other)
     code, report = check(app, last=True, now=NOW)
-    assert code == 0
-    assert "no tool or retrieval spans" in report["last"]["what"]
-    assert "retrieval span" in report["last"]["fix"]
+    # Not a capture failure on its own
+    assert code == (1 if other else 0)
+    assert "cannot check it" in report["last"]["what"]
+    assert "execute_tool" in report["last"]["fix"] and "retrieval span" in report["last"]["fix"]
 
 
 def test_no_spans_names_streaming_as_a_cause(app: Path) -> None:

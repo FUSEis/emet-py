@@ -30,7 +30,6 @@ def fresh_globals(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         _configure._reports = None
         _configure._said_off = False
         _configure._said_bad_provider = False
-        _configure._said_no_evidence = False
         _turn._listeners.clear()
 
     monkeypatch.setenv("EMET_APPLICATION_KEY", KEY)
@@ -608,30 +607,21 @@ def test_a_bad_hiding_variable_turns_emet_off_without_raising(
     assert "Emet is off: EMET_HIDE_USER must be true or false" in caplog.text
 
 
-def test_a_turn_without_evidence_warns_once(posts: list[dict[str, Any]], caplog: pytest.LogCaptureFixture) -> None:
-    results: list[DeliveryResult] = []
-    emet_sdk.configure(on_delivery=results.append)
-    with caplog.at_level(logging.WARNING, logger="emet_sdk"):
-        chat_turn()
-        chat_turn()
-        assert emet_sdk.flush(5)
-    assert [r["no_evidence"] for r in results] == [True, True]
-    assert caplog.text.count("cannot check") == 1
-    assert captured(results[0])
-
-
-def test_a_turn_with_a_retrieval_span_is_not_flagged(
-    posts: list[dict[str, Any]], caplog: pytest.LogCaptureFixture
+def test_a_conversation_without_evidence_is_logged_with_both_fixes(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    def post(url: str, headers: dict[str, str], body: bytes, timeout: float) -> Reply:
+        answer = {"accepted": len(json.loads(body)["spans"]), "gaps": {}, "no_evidence": True}
+        return Reply(202, {}, json.dumps(answer).encode())
+
+    monkeypatch.setattr(_transport, "urllib_post", post)
     results: list[DeliveryResult] = []
     emet_sdk.configure(on_delivery=results.append)
-    tracer = trace.get_tracer("test")
     with caplog.at_level(logging.WARNING, logger="emet_sdk"):
-        with (
-            emet_sdk.turn("team", "thread-1"),
-            tracer.start_as_current_span("retrieval", attributes={"gen_ai.operation.name": "retrieval"}),
-        ):
-            pass
+        chat_turn()
+        chat_turn()
         assert emet_sdk.flush(5)
-    assert [r["no_evidence"] for r in results] == [False]
-    assert "retrieval span" not in caplog.text
+    assert [(r["no_evidence"], captured(r)) for r in results] == [(True, True), (True, True)]
+    # Logged when the outcome changes, like any other problem
+    assert caplog.text.count("cannot check it") == 1
+    assert "execute_tool" in caplog.text and "retrieval span" in caplog.text

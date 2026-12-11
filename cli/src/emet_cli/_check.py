@@ -222,19 +222,21 @@ def _explain(result: dict[str, Any], trace: str, endpoint: str = "") -> tuple[st
             )
     if result.get("late"):
         problems.append(("part of the turn arrived after Emet closed the trace", "Send another question."))
+    if result.get("no_evidence"):
+        problems.append(
+            (
+                "its conversation has no tool result or retrieved document, so Emet cannot check it",
+                "If the agent calls tools, check they emit execute_tool spans; if its context is in the prompt, "
+                "send it as a retrieval span: https://github.com/FUSEis/emet-py#send-context-from-the-prompt-as-evidence",
+            )
+        )
     if not problems and result.get("late_after_retry"):
         return (
             f"Probably captured: {trace} was retried and Emet had already closed it.",
             "Look for the trace id under AI usage, Recent runs.",
         )
     if not problems:
-        taken = f"Captured: Emet took all of {trace} ({result.get('accepted', 0)} spans)."
-        if result.get("no_evidence"):
-            return (
-                f"{taken} It had no tool or retrieval spans, so there was nothing to check it against.",
-                "Send context that lives in the prompt as a retrieval span; see the SDK README.",
-            )
-        return taken, ""
+        return f"Captured: Emet took all of {trace} ({result.get('accepted', 0)} spans).", ""
     return (
         f"Emet received {trace}, but {'; '.join(p for p, _ in problems)}.",
         " ".join(dict.fromkeys(f for _, f in problems)),
