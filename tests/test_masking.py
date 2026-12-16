@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
 
@@ -9,6 +10,7 @@ from emet_sdk import Redaction
 from emet_sdk._envelope import build_envelope
 from emet_sdk._masking import from_environment
 from emet_sdk._processor import CapturedTurn
+from emet_sdk._redact import Scrubber
 from emet_sdk._turn import TurnInfo
 from tests.fixtures import load_turn, read
 from tests.test_envelope import op, span, turn_of
@@ -672,3 +674,210 @@ def test_the_manifest_counts_the_user() -> None:
     envelope = tool_turn(Redaction(pii=["email"]))
     assert envelope["enduser_ref"] == "[REDACTED:email]"
     assert envelope["spans"][0]["attributes"]["emet.masking"]["counts"]["email"] >= 1
+
+
+def chat_turn(messages: list[dict[str, Any]], redaction: Redaction) -> dict[str, Any]:
+    return build_envelope(
+        turn_of(
+            span(1, None, "agent", op("invoke_agent")),
+            span(2, 1, "chat", op("chat", **{"gen_ai.input.messages": json.dumps(messages)})),
+        ),
+        (),
+        redaction,
+    )
+
+
+def test_hiding_user_messages_hides_every_part_shape() -> None:
+    parts = [
+        {"type": "input_text", "text": "SECRET-INPUT"},
+        {"type": "file", "file_name": "SECRET-NAME.pdf", "uri": "https://files.example/SECRET-URI"},
+        {"type": "image_url", "image_url": {"url": "https://img.example/SECRET-IMG"}},
+        {"type": "uri", "uri": "https://SECRET-HOST.example"},
+    ]
+    envelope = chat_turn([{"role": "user", "parts": parts}], Redaction(hide=["user_messages"]))
+    assert "SECRET" not in json.dumps(envelope)
+    sent = envelope["spans"][1]["payload"]["input_messages"][0]["parts"]
+    assert [p["type"] for p in sent] == ["input_text", "file", "image_url", "uri"]
+    assert {p["content"] for p in sent} == {"[HIDDEN:user_message]"}
+
+
+def test_hiding_tool_results_hides_function_role_parts() -> None:
+    messages = [{"role": "function", "name": "crm_lookup", "parts": [{"type": "text", "content": "SECRET-FN"}]}]
+    envelope = chat_turn(messages, Redaction(hide=["tool_results"]))
+    assert "SECRET" not in json.dumps(envelope)
+    parts = envelope["spans"][1]["payload"]["input_messages"][0]["parts"]
+    assert parts == [{"type": "text", "content": "[HIDDEN:tool_result]"}]
+
+
+def test_a_hidden_tools_result_parts_are_hidden_by_their_call_id() -> None:
+    messages = [
+        {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "crm_lookup", "arguments": "{}"}}]},
+        {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "parts": [
+                {"type": "input_text", "text": "SECRET-RESULT"},
+                {"type": "tool_call_response", "response": "SECRET"},
+            ],
+        },
+    ]
+    envelope = chat_turn(messages, Redaction(hide_tools=["crm_lookup"]))
+    assert "SECRET" not in json.dumps(envelope)
+    parts = envelope["spans"][1]["payload"]["input_messages"][1]["parts"]
+    assert parts == [
+        {"type": "input_text", "content": "[HIDDEN:tool_result]"},
+        {"type": "tool_call_response", "response": "[HIDDEN:tool_result]"},
+    ]
+
+
+def test_hiding_leaves_the_answer_and_the_other_roles_alone() -> None:
+    messages = [
+        {"role": "system", "parts": [{"type": "text", "content": "Be brief"}]},
+        {"role": "user", "parts": [{"type": "text", "content": "SECRET"}, {"content": "SECRET typeless"}]},
+        {"role": "assistant", "parts": [{"type": "text", "content": "The answer"}]},
+    ]
+    envelope = chat_turn(messages, Redaction(hide=["user_messages", "tool_results"]))
+    payload = envelope["spans"][1]["payload"]
+    assert payload["system_instructions"] == [
+        {"type": "prompt_hash", "name": "sha256", "content": hashlib.sha256(b"Be brief").hexdigest()}
+    ]
+    sent = payload["input_messages"]
+    hidden = "[HIDDEN:user_message]"
+    assert sent[0]["parts"] == [{"type": "text", "content": hidden}, {"content": hidden}]
+    assert sent[1]["parts"] == [{"type": "text", "content": "The answer"}]
+
+
+def test_terms_never_rewrite_the_sdks_own_markers() -> None:
+    redaction = Redaction(
+        hide=["tool_results"],
+        pii=["email"],
+        terms={"tool": ["Tool"], "email": ["Email"], "redacted": ["Redacted"], "hidden": ["Hidden"]},
+        key=KEY,
+    )
+    tool = redaction.placeholder("tool")
+    assert redaction.text("Tool owner bob@acme.example", {}) == f"{tool} owner [REDACTED:email]"
+    assert redaction.text("[REDACTED:openai_key]", {}) == "[REDACTED:openai_key]"
+    envelope = build_envelope(turn_of(span(1, None, "agent", op("invoke_agent")), tool_span('"x"')), (), redaction)
+    assert envelope["spans"][1]["payload"]["result"] == "[HIDDEN:tool_result]"
+
+
+def test_text_that_only_looks_like_a_marker_is_still_masked() -> None:
+    redaction = Redaction(terms={"acme": ["Acme"]}, key=KEY)
+    assert "Acme" not in redaction.text("[REDACTED:Acme] [HIDDEN:Acme]", {})
+
+
+def test_the_manifest_never_pushes_the_turn_over_the_attribute_limit() -> None:
+    patterns = {f"rule_{index:03d}_{'x' * 40}": rf"\bW{index:03d}\b" for index in range(400)}
+    text = " ".join(f"W{index:03d}" for index in range(400))
+    attributes = {f"gen_ai.agent.note_{index}": "y" * 1000 for index in range(16)}
+    envelope = build_envelope(
+        turn_of(span(1, None, "agent", op("invoke_agent", **attributes)), tool_span(json.dumps(text))),
+        (),
+        Redaction(patterns=patterns),
+    )
+    turn = envelope["spans"][0]["attributes"]
+    assert len(json.dumps(turn, ensure_ascii=False).encode("utf-8")) <= 16384
+    assert turn["emet.masking"]["rules"] == ["pattern"] and turn["emet.masking"]["counts"] == {"pattern": 400}
+
+
+@pytest.mark.parametrize(
+    ("patterns", "text", "expected"),
+    [
+        (
+            {"account": r"\b\d{10}\b", "address": r"Address: [^\n]*"},
+            "Address: 12 Main St, acct 1234567890, Springfield IL 62701",
+            "[REDACTED:address]",
+        ),
+        ({"block": r"(?s)BEGIN.*?END"}, "BEGIN merger, [REDACTED:email] END", "[REDACTED:block]"),
+        ({"tail": r"result\] \w+"}, "[HIDDEN:tool_result] Acme", "[REDACTED:tail]"),
+    ],
+)
+def test_a_pattern_across_a_marker_masks_all_it_matched(patterns: dict[str, str], text: str, expected: str) -> None:
+    assert Redaction(patterns=patterns).text(text, {}) == expected
+
+
+def test_a_range_pattern_around_a_secret_masks_the_whole_range() -> None:
+    scrub = Scrubber((), Redaction(patterns={"block": r"(?s)<<.*?>>"}))
+    assert scrub.text(f"notes: <<call Acme token sk-ant-{'a' * 30} about it>> done") == "notes: [REDACTED:block] done"
+
+
+def test_text_shaped_like_a_placeholder_is_still_masked() -> None:
+    assert masked("owner Client_0123456789ab", patterns={"id": r"Client_[0-9a-f]{12}"}) == "owner [REDACTED:id]"
+    assert masked("x.Client_0123456789ab@acme.com", pii=["email"]) == "[REDACTED:email]"
+
+
+@pytest.mark.parametrize("marker", ["[MASKED:ssn]", "[HIDDEN:tool_error]", "[REDACTED:client_id]", "[REDACTED:term]"])
+def test_no_rule_rewrites_a_marker(marker: str) -> None:
+    redaction = Redaction(
+        patterns={"client_id": r"CL-\d+", "words": r"MASKED|HIDDEN|REDACTED|ssn|tool|client|id|term"},
+        terms={"error": ["error"]},
+        fields=["ssn"],
+        key=KEY,
+    )
+    assert redaction.text(marker, {}) == marker
+
+
+def test_a_real_placeholder_survives_a_later_pattern() -> None:
+    redaction = Redaction(terms={"acme": ["Acme"]}, key=KEY)
+    placeholder = redaction.placeholder("acme")
+    assert placeholder
+    redaction = Redaction(terms={"acme": ["Acme"]}, patterns={"hex": r"[0-9a-f]{12}"}, key=KEY)
+    assert redaction.text(placeholder, {}) == placeholder
+
+
+@pytest.mark.parametrize("name", ["pattern", "email", "term", "secret", "field", "secret_field", "hidden:x"])
+def test_a_pattern_named_like_a_built_in_rule_raises(name: str) -> None:
+    with pytest.raises(ValueError, match="taken by built-in rules"):
+        Redaction(patterns={name: "x"})
+
+
+def test_trimming_keeps_the_manifest_and_the_redaction_count() -> None:
+    patterns = {f"rule_{index:02d}_{'x' * 40}": rf"\bW{index:02d}\b" for index in range(30)}
+    text = " ".join(f"W{index:02d}" for index in range(30))
+    attributes = {f"gen_ai.agent.note_{index}": "y" * 1000 for index in range(16)}
+    redaction = Redaction(patterns=patterns)
+    assert 3000 < len(json.dumps(redaction.manifest({name: 1 for name in patterns}), separators=(",", ":"))) < 4096
+    envelope = build_envelope(
+        turn_of(span(1, None, "agent", op("invoke_agent", **attributes)), tool_span(json.dumps(text))), (), redaction
+    )
+    turn = envelope["spans"][0]["attributes"]
+    assert len(json.dumps(turn, ensure_ascii=False).encode("utf-8")) <= 16384
+    assert turn["emet.redactions"] == 30 and len(turn["emet.masking"]["rules"]) == 30
+
+
+def test_a_semconv_tool_message_is_hidden_by_its_response_parts_call_id() -> None:
+    messages = [
+        {"role": "assistant", "parts": [{"type": "tool_call", "id": "c1", "name": "crm_lookup", "arguments": "{}"}]},
+        {
+            "role": "tool",
+            "parts": [
+                {"type": "tool_call_response", "id": "c1", "response": "SECRET-A", "raw": "SECRET-RAW"},
+                {"type": "text", "content": "SECRET-B"},
+            ],
+        },
+    ]
+    envelope = chat_turn(messages, Redaction(hide_tools=["crm_lookup"]))
+    assert "SECRET" not in json.dumps(envelope)
+    assert envelope["spans"][1]["payload"]["input_messages"][1] == {
+        "role": "tool",
+        "parts": [
+            {"type": "tool_call_response", "id": "c1", "response": "[HIDDEN:tool_result]"},
+            {"type": "text", "content": "[HIDDEN:tool_result]"},
+        ],
+    }
+
+
+def test_a_hidden_user_message_sends_only_its_role_and_hidden_text() -> None:
+    messages = [
+        {
+            "role": "user",
+            "name": "SECRET-NAME",
+            "attachments": [{"url": "https://files.example/SECRET.pdf"}],
+            "tool_call_id": "SECRET-ID",
+            "finish_reason": "SECRET-REASON",
+            "content": "SECRET-TEXT",
+        }
+    ]
+    envelope = chat_turn(messages, Redaction(hide=["user_messages"]))
+    assert "SECRET" not in json.dumps(envelope)
+    assert envelope["spans"][1]["payload"]["input_messages"] == [{"role": "user", "content": "[HIDDEN:user_message]"}]

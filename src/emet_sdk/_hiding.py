@@ -7,6 +7,10 @@ from typing import Any
 
 from emet_sdk._masking import HIDE_PLACEHOLDERS, Redaction
 
+TOOL_MESSAGE_KEYS = frozenset({"role", "parts", "content", "name", "tool_call_id"})
+USER_MESSAGE_KEYS = frozenset({"role", "parts", "content"})
+TOOL_PART_KEYS = frozenset({"type", "id", "name", "arguments", "response"})
+
 
 def count(counts: dict[str, int], category: str) -> None:
     counts[f"hidden:{category}"] = counts.get(f"hidden:{category}", 0) + 1
@@ -52,14 +56,37 @@ class Hiding:
             container[key] = HIDE_PLACEHOLDERS[category]
             count(counts, category)
 
+        def withhold(part: dict[str, Any], category: str) -> None:
+            # Keep only the type: text, file names, URLs and data all go
+            kind = part.get("type")
+            part.clear()
+            if kind is not None:
+                part["type"] = kind
+            hide(part, "content", category)
+
+        def trim(part: dict[str, Any]) -> None:
+            # A hidden tool part keeps its type, id, name and the hidden field, nothing else
+            for key in [key for key in part if key not in TOOL_PART_KEYS]:
+                del part[key]
+
         for message in messages:
             role = message.get("role")
+            hide_user = role == "user" and hides("user_messages")
+            parts = message.get("parts", [])
+            hide_tool = role in ("tool", "function") and (
+                hides("tool_results")
+                or self.tool(message.get("name"), message.get("tool_call_id"))
+                or any(p.get("type") == "tool_call_response" and self.tool(p.get("name"), p.get("id")) for p in parts)
+            )
+            if hide_user or hide_tool:
+                # Keep only the keys that say what the message is: a name or an attachment is data
+                kept = TOOL_MESSAGE_KEYS if hide_tool else USER_MESSAGE_KEYS
+                for key in [key for key in message if key not in kept]:
+                    del message[key]
             if message.get("content"):
-                if role == "user" and hides("user_messages"):
+                if hide_user:
                     hide(message, "content", "user_messages")
-                elif role in ("tool", "function") and (
-                    hides("tool_results") or self.tool(message.get("name"), message.get("tool_call_id"))
-                ):
+                elif hide_tool:
                     hide(message, "content", "tool_results")
             legacy = message.get("function_call")
             for call in [*(message.get("tool_calls") or []), *([{"function": legacy}] if legacy else [])]:
@@ -70,16 +97,19 @@ class Hiding:
                     and (hides("tool_arguments") or self.tool(function.get("name"), call.get("id")))
                 ):
                     hide(function, "arguments", "tool_arguments")
-            for part in message.get("parts", []):
+            for part in parts:
                 kind = part.get("type")
                 whole_tool = self.tool(part.get("name"), part.get("id"))
-                hide_result = whole_tool or hides("tool_results")
-                text = kind in ("text", None) and part.get("content")
-                if kind == "tool_call" and "arguments" in part and (whole_tool or hides("tool_arguments")):
-                    hide(part, "arguments", "tool_arguments")
-                elif kind == "tool_call_response" and "response" in part and hide_result:
-                    hide(part, "response", "tool_results")
-                elif text and role == "user" and hides("user_messages"):
-                    hide(part, "content", "user_messages")
-                elif text and role == "tool" and hide_result:
-                    hide(part, "content", "tool_results")
+                hide_result = whole_tool or hide_tool or hides("tool_results")
+                if kind == "tool_call":
+                    if "arguments" in part and (whole_tool or hides("tool_arguments")):
+                        trim(part)
+                        hide(part, "arguments", "tool_arguments")
+                elif kind == "tool_call_response":
+                    if "response" in part and hide_result:
+                        trim(part)
+                        hide(part, "response", "tool_results")
+                elif hide_user:
+                    withhold(part, "user_messages")
+                elif role in ("tool", "function") and hide_result:
+                    withhold(part, "tool_results")
