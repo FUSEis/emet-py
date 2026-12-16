@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-16
+
 ### Added
 
 - `configure(redaction=emet_sdk.Redaction(...))` masks your own data inside your process before a turn is sent: `hide` withholds tool arguments, tool results, retrieval documents, the user's messages or the user; `hide_tools` withholds every call to named tools; `terms` gives each client a stable placeholder keyed with your secret; `patterns`, `pii` and `fields` mask by regular expression, the built-in email pattern or JSON key; and `mask` runs your own function last. A turn whose `mask` function fails is skipped as `mask_failed`, never sent unmasked. The rules also run on the conversation id, the session id and the resource, a hidden tool's error message is hidden on the spans it passes through, a masked id keeps a keyed hash so conversations never merge, a single string where a list belongs raises at startup, and an unknown hiding variable or one that is not true or false turns Emet off. A hidden message keeps only each part's type, so `input_text`, file, image and URL parts and `function` role text are withheld too, a hidden tool's `tool_call_response` part is hidden by the message's call id too, and no rule rewrites a `[HIDDEN:...]`, `[REDACTED:...]` or `[MASKED:...]` marker or a placeholder another rule wrote, so a term such as "tool" leaves `[HIDDEN:tool_result]` whole; a pattern that runs into a marker takes the marker with it. A pattern named after a built-in rule raises at startup.
@@ -83,7 +85,8 @@ The first release.
 - `flush()` waits for finished turns to be sent, and runs for up to 5 seconds at exit.
 - Secrets are redacted from every string, the Emet key included, the system prompt is sent as a SHA-256 hash, inline files and images are replaced by their type, size and digest, and a failed call sends its error message without the stack trace.
 
-[Unreleased]: https://github.com/FUSEis/emet-py/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/FUSEis/emet-py/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/FUSEis/emet-py/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/FUSEis/emet-py/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/FUSEis/emet-py/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/FUSEis/emet-py/compare/v0.1.0...v0.1.1
