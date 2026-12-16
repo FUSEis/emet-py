@@ -7,7 +7,9 @@ from typing import Any
 
 from emet_sdk._masking import HIDE_PLACEHOLDERS, Redaction
 
-MESSAGE_KEYS = frozenset({"role", "parts", "content", "name", "tool_call_id", "finish_reason"})
+TOOL_MESSAGE_KEYS = frozenset({"role", "parts", "content", "name", "tool_call_id"})
+USER_MESSAGE_KEYS = frozenset({"role", "parts", "content"})
+TOOL_PART_KEYS = frozenset({"type", "id", "name", "arguments", "response"})
 
 
 def count(counts: dict[str, int], category: str) -> None:
@@ -62,6 +64,11 @@ class Hiding:
                 part["type"] = kind
             hide(part, "content", category)
 
+        def trim(part: dict[str, Any]) -> None:
+            # A hidden tool part keeps its type, id, name and the hidden field, nothing else
+            for key in [key for key in part if key not in TOOL_PART_KEYS]:
+                del part[key]
+
         for message in messages:
             role = message.get("role")
             hide_user = role == "user" and hides("user_messages")
@@ -73,7 +80,7 @@ class Hiding:
             )
             if hide_user or hide_tool:
                 # Keep only the keys that say what the message is: a name or an attachment is data
-                kept = MESSAGE_KEYS if hide_tool else MESSAGE_KEYS - {"name"}
+                kept = TOOL_MESSAGE_KEYS if hide_tool else USER_MESSAGE_KEYS
                 for key in [key for key in message if key not in kept]:
                     del message[key]
             if message.get("content"):
@@ -96,9 +103,11 @@ class Hiding:
                 hide_result = whole_tool or hide_tool or hides("tool_results")
                 if kind == "tool_call":
                     if "arguments" in part and (whole_tool or hides("tool_arguments")):
+                        trim(part)
                         hide(part, "arguments", "tool_arguments")
                 elif kind == "tool_call_response":
                     if "response" in part and hide_result:
+                        trim(part)
                         hide(part, "response", "tool_results")
                 elif hide_user:
                     withhold(part, "user_messages")

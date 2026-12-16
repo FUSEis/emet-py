@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
 
@@ -736,7 +737,11 @@ def test_hiding_leaves_the_answer_and_the_other_roles_alone() -> None:
         {"role": "assistant", "parts": [{"type": "text", "content": "The answer"}]},
     ]
     envelope = chat_turn(messages, Redaction(hide=["user_messages", "tool_results"]))
-    sent = envelope["spans"][1]["payload"]["input_messages"]
+    payload = envelope["spans"][1]["payload"]
+    assert payload["system_instructions"] == [
+        {"type": "prompt_hash", "name": "sha256", "content": hashlib.sha256(b"Be brief").hexdigest()}
+    ]
+    sent = payload["input_messages"]
     hidden = "[HIDDEN:user_message]"
     assert sent[0]["parts"] == [{"type": "text", "content": hidden}, {"content": hidden}]
     assert sent[1]["parts"] == [{"type": "text", "content": "The answer"}]
@@ -846,12 +851,20 @@ def test_a_semconv_tool_message_is_hidden_by_its_response_parts_call_id() -> Non
         {
             "role": "tool",
             "parts": [
-                {"type": "tool_call_response", "id": "c1", "response": "SECRET-A"},
+                {"type": "tool_call_response", "id": "c1", "response": "SECRET-A", "raw": "SECRET-RAW"},
                 {"type": "text", "content": "SECRET-B"},
             ],
         },
     ]
-    assert "SECRET" not in json.dumps(chat_turn(messages, Redaction(hide_tools=["crm_lookup"])))
+    envelope = chat_turn(messages, Redaction(hide_tools=["crm_lookup"]))
+    assert "SECRET" not in json.dumps(envelope)
+    assert envelope["spans"][1]["payload"]["input_messages"][1] == {
+        "role": "tool",
+        "parts": [
+            {"type": "tool_call_response", "id": "c1", "response": "[HIDDEN:tool_result]"},
+            {"type": "text", "content": "[HIDDEN:tool_result]"},
+        ],
+    }
 
 
 def test_a_hidden_user_message_sends_only_its_role_and_hidden_text() -> None:
@@ -860,6 +873,8 @@ def test_a_hidden_user_message_sends_only_its_role_and_hidden_text() -> None:
             "role": "user",
             "name": "SECRET-NAME",
             "attachments": [{"url": "https://files.example/SECRET.pdf"}],
+            "tool_call_id": "SECRET-ID",
+            "finish_reason": "SECRET-REASON",
             "content": "SECRET-TEXT",
         }
     ]

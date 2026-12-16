@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import copy
 import hashlib
 import hmac
@@ -174,15 +175,20 @@ class Redaction:
         """Replaces each match with its marker. A match inside a marker is left alone; one that overlaps a marker
         also takes the marker, so nothing it matched is sent."""
         spans = [match.span() for match in self._markers.finditer(text)]
+        rights = [right for _, right in spans]
         out: list[str] = []
         last = 0
         for match in pattern.finditer(text):
             start, end = match.span()
-            if start == end or any(left <= start and end <= right for left, right in spans):
+            if start == end:
                 continue
-            for left, right in spans:
-                if left < end and start < right:
-                    start, end = min(start, left), max(end, right)
+            # Spans are sorted and never overlap, so the ones a match touches sit together from here
+            index = bisect.bisect_right(rights, start)
+            if index < len(spans) and spans[index][0] <= start and end <= spans[index][1]:
+                continue
+            while index < len(spans) and spans[index][0] < end:
+                start, end = min(start, spans[index][0]), max(end, spans[index][1])
+                index += 1
             start = max(start, last)
             if end <= start:
                 continue
