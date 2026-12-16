@@ -18,6 +18,7 @@ MIN_KEY_BYTES = 32
 PLACEHOLDER_PREFIX = "Client_"
 MANIFEST_VERSION = 1
 MANIFEST_MAX_BYTES = 4096
+RESERVED_RULES = frozenset({"pattern", "term", "secret", "field", "secret_field", "email"})
 
 HIDE_CATEGORIES = ("tool_arguments", "tool_results", "retrieval_documents", "user_messages", "user")
 HIDE_PLACEHOLDERS = {
@@ -64,6 +65,9 @@ class Redaction:
         if unknown:
             raise ValueError(f"Unknown pii patterns: {sorted(unknown)}. Use {list(PII_PATTERNS)}.")
         self.pii = tuple(name for name in PII_PATTERNS if name in chosen)
+        taken = sorted(name for name in (patterns or {}) if name in RESERVED_RULES or name.startswith("hidden:"))
+        if taken:
+            raise ValueError(f"Pattern names {taken} are taken by built-in rules. Rename them.")
         try:
             self.patterns = {name: re.compile(pattern) for name, pattern in (patterns or {}).items()}
         except re.error as error:
@@ -89,8 +93,9 @@ class Redaction:
         kinds |= {*self.patterns, *self.pii}
         markers = [*HIDE_PLACEHOLDERS.values(), HIDDEN_TOOL_ERROR, *(f"[REDACTED:{kind}]" for kind in kinds)]
         markers += [f"[MASKED:{field[:64]}]" for field in self.fields]
+        markers += list(self._display)
         body = "|".join(re.escape(marker) for marker in sorted(markers, key=len, reverse=True))
-        return re.compile(f"({body}|{re.escape(PLACEHOLDER_PREFIX)}[0-9a-f]{{12}}(?![0-9a-f]))")
+        return re.compile(f"({body})")
 
     def _compile_terms(self, terms: Mapping[str, Iterable[str]]) -> None:
         if not self.key or len(self.key) < MIN_KEY_BYTES:
@@ -156,17 +161,38 @@ class Redaction:
         return key.lower() in self.fields
 
     def text(self, text: str, counts: dict[str, int]) -> str:
-        """Applies the customer's patterns, the personal data patterns, then the terms, never inside a marker."""
+        """Applies the customer's patterns, the personal data patterns, then the terms, never rewriting a marker."""
         for name, pattern in self.patterns.items():
-            text = self._between(text, lambda gap, n=name, p=pattern: _sub(p, f"[REDACTED:{n}]", gap, counts, n))
+            text = self._replace(pattern, name, text, counts)
         for name in self.pii:
-            text = self._between(text, lambda gap, n=name: _sub(PII_PATTERNS[n], f"[REDACTED:{n}]", gap, counts, n))
+            text = self._replace(PII_PATTERNS[name], name, text, counts)
         if self._terms is not None:
             text = self._between(text, lambda gap: self._swap_terms(gap, counts))
         return text
 
+    def _replace(self, pattern: re.Pattern[str], name: str, text: str, counts: dict[str, int]) -> str:
+        """Replaces each match with its marker. A match inside a marker is left alone; one that overlaps a marker
+        also takes the marker, so nothing it matched is sent."""
+        spans = [match.span() for match in self._markers.finditer(text)]
+        out: list[str] = []
+        last = 0
+        for match in pattern.finditer(text):
+            start, end = match.span()
+            if start == end or any(left <= start and end <= right for left, right in spans):
+                continue
+            for left, right in spans:
+                if left < end and start < right:
+                    start, end = min(start, left), max(end, right)
+            start = max(start, last)
+            if end <= start:
+                continue
+            out += [text[last:start], f"[REDACTED:{name}]"]
+            last = end
+            _add(counts, name, 1)
+        return "".join([*out, text[last:]]) if out else text
+
     def _between(self, text: str, rule: Callable[[str], str]) -> str:
-        """Applies a rule to the text between markers, so no rule rewrites a marker another one wrote."""
+        """Applies a word rule to the text between markers, so it never rewrites one."""
         pieces = self._markers.split(text)
         if len(pieces) == 1:
             return rule(text)
@@ -212,7 +238,7 @@ class Redaction:
             manifest["placeholder_prefix"] = PLACEHOLDER_PREFIX
         if self.mask is not None:
             manifest["mask"] = True
-        if len(json.dumps(manifest, ensure_ascii=False).encode("utf-8")) > MANIFEST_MAX_BYTES:
+        if len(json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > MANIFEST_MAX_BYTES:
             # Customer pattern names are the only part without a bound: count them as one rule
             named = set(self.patterns)
             pattern_total = sum(count for name, count in counts.items() if name in named)
@@ -221,12 +247,6 @@ class Redaction:
                 sorted({**{k: v for k, v in counts.items() if k not in named}, "pattern": pattern_total}.items())
             )
         return manifest
-
-
-def _sub(pattern: re.Pattern[str], marker: str, text: str, counts: dict[str, int], name: str) -> str:
-    text, replaced = pattern.subn(marker, text)
-    _add(counts, name, replaced)
-    return text
 
 
 def _fold(text: str) -> str:

@@ -83,7 +83,7 @@ class Hiding:
             for part in message.get("parts", []):
                 kind = part.get("type")
                 whole_tool = self.tool(part.get("name"), part.get("id"))
-                hide_result = whole_tool or hides("tool_results")
+                hide_result = whole_tool or hide_tool or hides("tool_results")
                 if kind == "tool_call":
                     if "arguments" in part and (whole_tool or hides("tool_arguments")):
                         hide(part, "arguments", "tool_arguments")
@@ -92,5 +92,5 @@ class Hiding:
                         hide(part, "response", "tool_results")
                 elif hide_user:
                     withhold(part, "user_messages")
-                elif hide_tool or (role in ("tool", "function") and hide_result):
+                elif role in ("tool", "function") and hide_result:
                     withhold(part, "tool_results")
