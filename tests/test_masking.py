@@ -672,3 +672,74 @@ def test_the_manifest_counts_the_user() -> None:
     envelope = tool_turn(Redaction(pii=["email"]))
     assert envelope["enduser_ref"] == "[REDACTED:email]"
     assert envelope["spans"][0]["attributes"]["emet.masking"]["counts"]["email"] >= 1
+
+
+def chat_turn(messages: list[dict[str, Any]], redaction: Redaction) -> dict[str, Any]:
+    return build_envelope(
+        turn_of(
+            span(1, None, "agent", op("invoke_agent")),
+            span(2, 1, "chat", op("chat", **{"gen_ai.input.messages": json.dumps(messages)})),
+        ),
+        (),
+        redaction,
+    )
+
+
+def test_hiding_user_messages_hides_every_part_shape() -> None:
+    parts = [
+        {"type": "input_text", "text": "SECRET-INPUT"},
+        {"type": "file", "file_name": "SECRET-NAME.pdf", "uri": "https://files.example/SECRET-URI"},
+        {"type": "image_url", "image_url": {"url": "https://img.example/SECRET-IMG"}},
+        {"type": "uri", "uri": "https://SECRET-HOST.example"},
+    ]
+    envelope = chat_turn([{"role": "user", "parts": parts}], Redaction(hide=["user_messages"]))
+    assert "SECRET" not in json.dumps(envelope)
+    sent = envelope["spans"][1]["payload"]["input_messages"][0]["parts"]
+    assert [p["type"] for p in sent] == ["input_text", "file", "image_url", "uri"]
+    assert {p["content"] for p in sent} == {"[HIDDEN:user_message]"}
+
+
+def test_hiding_tool_results_hides_function_role_parts() -> None:
+    messages = [{"role": "function", "name": "crm_lookup", "parts": [{"type": "text", "content": "SECRET-FN"}]}]
+    assert "SECRET" not in json.dumps(chat_turn(messages, Redaction(hide=["tool_results"])))
+
+
+def test_a_hidden_tools_result_parts_are_hidden_by_their_call_id() -> None:
+    messages = [
+        {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "crm_lookup", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "parts": [{"type": "input_text", "text": "SECRET-RESULT"}]},
+    ]
+    assert "SECRET" not in json.dumps(chat_turn(messages, Redaction(hide_tools=["crm_lookup"])))
+
+
+def test_terms_never_rewrite_the_sdks_own_markers() -> None:
+    redaction = Redaction(
+        hide=["tool_results"],
+        pii=["email"],
+        terms={"tool": ["Tool"], "email": ["Email"], "redacted": ["Redacted"], "hidden": ["Hidden"]},
+        key=KEY,
+    )
+    tool = redaction.placeholder("tool")
+    assert redaction.text("Tool owner bob@acme.example", {}) == f"{tool} owner [REDACTED:email]"
+    assert redaction.text("[REDACTED:openai_key]", {}) == "[REDACTED:openai_key]"
+    envelope = build_envelope(turn_of(span(1, None, "agent", op("invoke_agent")), tool_span('"x"')), (), redaction)
+    assert envelope["spans"][1]["payload"]["result"] == "[HIDDEN:tool_result]"
+
+
+def test_text_that_only_looks_like_a_marker_is_still_masked() -> None:
+    redaction = Redaction(terms={"acme": ["Acme"]}, key=KEY)
+    assert "Acme" not in redaction.text("[REDACTED:Acme] [HIDDEN:Acme]", {})
+
+
+def test_the_manifest_never_pushes_the_turn_over_the_attribute_limit() -> None:
+    patterns = {f"rule_{index:03d}_{'x' * 40}": rf"\bW{index:03d}\b" for index in range(400)}
+    text = " ".join(f"W{index:03d}" for index in range(400))
+    attributes = {f"gen_ai.agent.note_{index}": "y" * 1000 for index in range(16)}
+    envelope = build_envelope(
+        turn_of(span(1, None, "agent", op("invoke_agent", **attributes)), tool_span(json.dumps(text))),
+        (),
+        Redaction(patterns=patterns),
+    )
+    turn = envelope["spans"][0]["attributes"]
+    assert len(json.dumps(turn, ensure_ascii=False).encode("utf-8")) <= 16384
+    assert turn["emet.masking"]["rules"] == ["pattern"] and turn["emet.masking"]["counts"] == {"pattern": 400}

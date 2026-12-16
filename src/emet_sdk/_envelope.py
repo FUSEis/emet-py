@@ -165,6 +165,8 @@ def build_envelope(
     if redaction is not None:
         hidden_tools = len(hiding.tools) if hiding else 0
         turn_entry.setdefault("attributes", {})["emet.masking"] = redaction.manifest(scrub.counts, hidden_tools)
+    if "attributes" in turn_entry:
+        fit_attributes(turn_entry["attributes"], ("emet.masking", "emet.redactions"))
 
     trace_id = identifier(f"{root.context.trace_id:032x}-{root_id}" if root.context else root_id, TRACE_ID_MAX)
     envelope: dict[str, Any] = {
@@ -359,8 +361,16 @@ def _attributes(attrs: Mapping[str, Any], scrub: Scrubber) -> dict[str, Any]:
         else value
         for key, value in kept.items()
     }
-    while kept and len(json.dumps(kept, ensure_ascii=False).encode("utf-8")) > ATTRIBUTES_MAX_BYTES:
-        kept.pop(max(kept, key=lambda k: len(json.dumps(kept[k], ensure_ascii=False))))
+    return fit_attributes(kept)
+
+
+def fit_attributes(kept: dict[str, Any], keep: tuple[str, ...] = ()) -> dict[str, Any]:
+    """Drops the largest attributes, never one named in keep, until they fit the limit Emet enforces."""
+    while len(json.dumps(kept, ensure_ascii=False).encode("utf-8")) > ATTRIBUTES_MAX_BYTES:
+        droppable = [key for key in kept if key not in keep]
+        if not droppable:
+            break
+        kept.pop(max(droppable, key=lambda k: len(json.dumps(kept[k], ensure_ascii=False))))
     return kept
 
 

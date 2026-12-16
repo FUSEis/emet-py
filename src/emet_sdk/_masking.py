@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import hmac
+import json
 import logging
 import os
 import re
@@ -16,6 +17,7 @@ KEY_VARIABLE = "EMET_REDACTION_KEY"
 MIN_KEY_BYTES = 32
 PLACEHOLDER_PREFIX = "Client_"
 MANIFEST_VERSION = 1
+MANIFEST_MAX_BYTES = 4096
 
 HIDE_CATEGORIES = ("tool_arguments", "tool_results", "retrieval_documents", "user_messages", "user")
 HIDE_PLACEHOLDERS = {
@@ -77,6 +79,18 @@ class Redaction:
         self._accented: dict[str, set[str]] = {}
         if terms:
             self._compile_terms(terms)
+        self._markers = self._compile_markers()
+
+    def _compile_markers(self) -> re.Pattern[str]:
+        """The exact markers this SDK writes, which later rules must leave whole."""
+        from emet_sdk._redact import SECRET_PATTERNS
+
+        kinds = {kind for kind, _, _ in SECRET_PATTERNS} | {"emet_key", "secret_field", "term"}
+        kinds |= {*self.patterns, *self.pii}
+        markers = [*HIDE_PLACEHOLDERS.values(), HIDDEN_TOOL_ERROR, *(f"[REDACTED:{kind}]" for kind in kinds)]
+        markers += [f"[MASKED:{field[:64]}]" for field in self.fields]
+        body = "|".join(re.escape(marker) for marker in sorted(markers, key=len, reverse=True))
+        return re.compile(f"({body}|{re.escape(PLACEHOLDER_PREFIX)}[0-9a-f]{{12}}(?![0-9a-f]))")
 
     def _compile_terms(self, terms: Mapping[str, Iterable[str]]) -> None:
         if not self.key or len(self.key) < MIN_KEY_BYTES:
@@ -142,16 +156,21 @@ class Redaction:
         return key.lower() in self.fields
 
     def text(self, text: str, counts: dict[str, int]) -> str:
-        """Applies the customer's patterns, the built-in personal data patterns, then the terms."""
+        """Applies the customer's patterns, the personal data patterns, then the terms, never inside a marker."""
         for name, pattern in self.patterns.items():
-            text, replaced = pattern.subn(f"[REDACTED:{name}]", text)
-            _add(counts, name, replaced)
+            text = self._between(text, lambda gap, n=name, p=pattern: _sub(p, f"[REDACTED:{n}]", gap, counts, n))
         for name in self.pii:
-            text, replaced = PII_PATTERNS[name].subn(f"[REDACTED:{name}]", text)
-            _add(counts, name, replaced)
+            text = self._between(text, lambda gap, n=name: _sub(PII_PATTERNS[n], f"[REDACTED:{n}]", gap, counts, n))
         if self._terms is not None:
-            text = self._swap_terms(text, counts)
+            text = self._between(text, lambda gap: self._swap_terms(gap, counts))
         return text
+
+    def _between(self, text: str, rule: Callable[[str], str]) -> str:
+        """Applies a rule to the text between markers, so no rule rewrites a marker another one wrote."""
+        pieces = self._markers.split(text)
+        if len(pieces) == 1:
+            return rule(text)
+        return "".join(piece if index % 2 else rule(piece) for index, piece in enumerate(pieces))
 
     def _swap_terms(self, text: str, counts: dict[str, int]) -> str:
         folded, index = _folded(text)
@@ -193,7 +212,21 @@ class Redaction:
             manifest["placeholder_prefix"] = PLACEHOLDER_PREFIX
         if self.mask is not None:
             manifest["mask"] = True
+        if len(json.dumps(manifest, ensure_ascii=False).encode("utf-8")) > MANIFEST_MAX_BYTES:
+            # Customer pattern names are the only part without a bound: count them as one rule
+            named = set(self.patterns)
+            pattern_total = sum(count for name, count in counts.items() if name in named)
+            manifest["rules"] = sorted([*(name for name in manifest["rules"] if name not in named), "pattern"])
+            manifest["counts"] = dict(
+                sorted({**{k: v for k, v in counts.items() if k not in named}, "pattern": pattern_total}.items())
+            )
         return manifest
+
+
+def _sub(pattern: re.Pattern[str], marker: str, text: str, counts: dict[str, int], name: str) -> str:
+    text, replaced = pattern.subn(marker, text)
+    _add(counts, name, replaced)
+    return text
 
 
 def _fold(text: str) -> str:
