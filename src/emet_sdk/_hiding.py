@@ -7,6 +7,8 @@ from typing import Any
 
 from emet_sdk._masking import HIDE_PLACEHOLDERS, Redaction
 
+MESSAGE_KEYS = frozenset({"role", "parts", "content", "name", "tool_call_id", "finish_reason"})
+
 
 def count(counts: dict[str, int], category: str) -> None:
     counts[f"hidden:{category}"] = counts.get(f"hidden:{category}", 0) + 1
@@ -63,9 +65,17 @@ class Hiding:
         for message in messages:
             role = message.get("role")
             hide_user = role == "user" and hides("user_messages")
+            parts = message.get("parts", [])
             hide_tool = role in ("tool", "function") and (
-                hides("tool_results") or self.tool(message.get("name"), message.get("tool_call_id"))
+                hides("tool_results")
+                or self.tool(message.get("name"), message.get("tool_call_id"))
+                or any(p.get("type") == "tool_call_response" and self.tool(p.get("name"), p.get("id")) for p in parts)
             )
+            if hide_user or hide_tool:
+                # Keep only the keys that say what the message is: a name or an attachment is data
+                kept = MESSAGE_KEYS if hide_tool else MESSAGE_KEYS - {"name"}
+                for key in [key for key in message if key not in kept]:
+                    del message[key]
             if message.get("content"):
                 if hide_user:
                     hide(message, "content", "user_messages")
@@ -80,7 +90,7 @@ class Hiding:
                     and (hides("tool_arguments") or self.tool(function.get("name"), call.get("id")))
                 ):
                     hide(function, "arguments", "tool_arguments")
-            for part in message.get("parts", []):
+            for part in parts:
                 kind = part.get("type")
                 whole_tool = self.tool(part.get("name"), part.get("id"))
                 hide_result = whole_tool or hide_tool or hides("tool_results")

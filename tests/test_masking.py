@@ -838,3 +838,31 @@ def test_trimming_keeps_the_manifest_and_the_redaction_count() -> None:
     turn = envelope["spans"][0]["attributes"]
     assert len(json.dumps(turn, ensure_ascii=False).encode("utf-8")) <= 16384
     assert turn["emet.redactions"] == 30 and len(turn["emet.masking"]["rules"]) == 30
+
+
+def test_a_semconv_tool_message_is_hidden_by_its_response_parts_call_id() -> None:
+    messages = [
+        {"role": "assistant", "parts": [{"type": "tool_call", "id": "c1", "name": "crm_lookup", "arguments": "{}"}]},
+        {
+            "role": "tool",
+            "parts": [
+                {"type": "tool_call_response", "id": "c1", "response": "SECRET-A"},
+                {"type": "text", "content": "SECRET-B"},
+            ],
+        },
+    ]
+    assert "SECRET" not in json.dumps(chat_turn(messages, Redaction(hide_tools=["crm_lookup"])))
+
+
+def test_a_hidden_user_message_sends_only_its_role_and_hidden_text() -> None:
+    messages = [
+        {
+            "role": "user",
+            "name": "SECRET-NAME",
+            "attachments": [{"url": "https://files.example/SECRET.pdf"}],
+            "content": "SECRET-TEXT",
+        }
+    ]
+    envelope = chat_turn(messages, Redaction(hide=["user_messages"]))
+    assert "SECRET" not in json.dumps(envelope)
+    assert envelope["spans"][1]["payload"]["input_messages"] == [{"role": "user", "content": "[HIDDEN:user_message]"}]

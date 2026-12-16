@@ -243,9 +243,10 @@ class Redaction:
             named = set(self.patterns)
             pattern_total = sum(count for name, count in counts.items() if name in named)
             manifest["rules"] = sorted([*(name for name in manifest["rules"] if name not in named), "pattern"])
-            manifest["counts"] = dict(
-                sorted({**{k: v for k, v in counts.items() if k not in named}, "pattern": pattern_total}.items())
-            )
+            kept = {k: v for k, v in counts.items() if k not in named}
+            if pattern_total:
+                kept["pattern"] = pattern_total
+            manifest["counts"] = dict(sorted(kept.items()))
         return manifest
 
 
