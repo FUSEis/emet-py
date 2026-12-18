@@ -51,6 +51,8 @@ emet-cli = { workspace = true }
 
 [dependency-groups]
 dev = [
+    # Records the Anthropic fixtures; the tests read them without it
+    "anthropic==2.22.0",
     "emet-cli",
     # Pydantic AI needs Python 3.11; its tests skip on 3.10
     "pydantic-ai-slim==2.63.0; python_version >= '3.11'",

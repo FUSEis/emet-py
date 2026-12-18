@@ -23,12 +23,12 @@ your app ── turn() ──┐
 
 - **Only GenAI spans are kept**: those with a `gen_ai.operation.name`. A kept span whose parent was dropped reattaches to its nearest kept ancestor.
 - **The agent span becomes the turn.** When the top of the tree is a bare model or tool call, a synthetic turn span is added above it, so its content is kept. The turn runs from the first span's start to the last span's end.
-- **The final output** is the last model call that finished normally with text and no tool call.
+- **The final output** is the last model call that finished normally with text and no tool call. Normal is the provider's own word for it, such as `stop`, Gemini's `STOP` or Anthropic's `end_turn`, read from `gen_ai.response.finish_reasons`, then `anthropic.message.stop_reason`, then the output message. A call that records no reason counts as normal, and the decision reads the reason before masking.
 - **The conversation id comes from `turn()`**, never from the spans: Pydantic AI generates a fresh one per run when the app passes none.
 - **Identifiers** outside Emet's charset are sent as a readable prefix and a hash, so two distinct ids never collide.
 - **Redaction** (`_redact.py`) runs over every string the envelope carries, as the README describes, and counts what it replaced.
 
-The mapping is pinned by fixtures: spans recorded from real Pydantic AI runs, and the envelope each must build (`tests/fixtures/`). Emet keeps byte-identical copies and posts them through its real endpoint, so a change to either side's reading of the format fails a test before it reaches a customer.
+The mapping is pinned by fixtures: spans recorded from real Pydantic AI runs and Anthropic SDK calls, and the envelope each must build (`tests/fixtures/`). Emet keeps byte-identical copies of the Pydantic AI ones and posts them through its real endpoint, so a change to either side's reading of the format fails a test before it reaches a customer.
 
 ## Sending
 

@@ -10,23 +10,15 @@ import contextlib
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic_ai import Agent, BinaryContent, InstrumentationSettings
 from pydantic_ai.capabilities import Instrumentation
 from pydantic_ai.models.test import TestModel
 
-from tests.fixtures import dump_spans, write
+from tests.fixtures import dump_spans, stable, write
 
-RESOURCE = {
-    "service.name": "support-agent",
-    "service.version": "1.4.0",
-    "deployment.environment.name": "development",
-    "telemetry.sdk.name": "opentelemetry",
-    "telemetry.sdk.language": "python",
-}
 # Values that change on every run
 STABLE = {
     "gen_ai.agent.call.id": "agent-call-1",
@@ -79,37 +71,13 @@ def make_failing_agent(provider: TracerProvider) -> Agent[None, str]:
     return agent
 
 
-def stable(spans: tuple[ReadableSpan, ...]) -> list[ReadableSpan]:
-    out: list[ReadableSpan] = []
-    for span in spans:
-        attributes = {k: STABLE.get(k, v) for k, v in (span.attributes or {}).items()}
-        events = [
-            type(e)(e.name, {k: STABLE.get(k, v) for k, v in (e.attributes or {}).items()}, e.timestamp)
-            for e in span.events
-        ]
-        out.append(
-            ReadableSpan(
-                name=span.name,
-                context=span.context,
-                parent=span.parent,
-                resource=Resource(RESOURCE),
-                attributes=attributes,
-                events=events,
-                status=span.status,
-                start_time=span.start_time,
-                end_time=span.end_time,
-            )
-        )
-    return out
-
-
 async def record(name: str, turn: dict[str, Any], run: Callable[[TracerProvider], Awaitable[Any]]) -> None:
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     with contextlib.suppress(ConnectionError):
         await run(provider)
-    write(name, "spans", dump_spans(stable(exporter.get_finished_spans()), turn))
+    write(name, "spans", dump_spans(stable(exporter.get_finished_spans(), STABLE), turn))
 
 
 async def main() -> None:
