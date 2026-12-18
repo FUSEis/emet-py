@@ -62,7 +62,29 @@ async def chat_stream(body: ChatIn, user=Depends(current_user)):
 
 ### Send context from the prompt as evidence
 
-Emet checks an answer against the tool results and retrieved documents in its conversation, never against the prompt. When a conversation has none, Emet still takes the turn but cannot check it: the delivery result has `no_evidence` set and the SDK logs a warning. If your agent's tools are instrumented, that is all it needs. If its context sits in the prompt instead, send that context as a retrieval span inside `turn()`:
+Emet checks an answer against the tool results and retrieved documents in its conversation, never against the prompt. When a conversation has none, Emet still takes the turn but cannot check it: the delivery result has `no_evidence` set and the SDK logs a warning.
+
+What makes a turn checkable:
+
+- **Send the data the answer quotes.** Emet can only verify a figure it can find. Send the rows a query returned, not a summary of them or a profile of their columns: an answer that cites one ad's 1,417 clicks needs that ad's row.
+- **Send it as a tool result or a retrieved document.** Context pasted into the prompt is never evidence, and a model's own messages are not either.
+- **Keep each result to what the agent read.** Cut very large results to the rows the agent saw, and say how many were left out.
+- **Keep one conversation in one Application.** Emet keeps a conversation's evidence within the Application that sent it. If several agents answer in the same conversation, send them with the same key, or give each agent its own evidence.
+
+Tools that a framework instrumented, such as Pydantic AI's, already send their results. A tool your own code runs needs `tool_call()` around it, inside `turn()`. Pass the model's tool call id so Emet can pair the call with the model's request for it:
+
+```python
+with emet_sdk.turn(tenant_ref=user.team_external_id, conversation_id=thread.id, user=user.email):
+    for use in response.content:
+        if use.type == "tool_use":
+            with emet_sdk.tool_call(use.name, use.input, call_id=use.id) as call:
+                rows = run_query(**use.input)
+                call.result(rows)
+```
+
+`result()` takes a string as written and anything else as JSON. An exception inside the block marks the call failed, so it is not counted as evidence, and is raised as usual. Your masking rules apply to the call; `hide_tools` withholds it, and then the claims that rest on it cannot be checked.
+
+If the context sits in the prompt instead, send that context as a retrieval span inside `turn()`:
 
 ```python
 import json
