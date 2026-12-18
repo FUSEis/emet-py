@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- `emet_sdk.tool_call(name, arguments, call_id=...)` records a tool your own code runs, so Emet can check answers against its result. Call `result()` on what the block gives you; an exception marks the call failed and is raised as usual. The README lists what makes a turn checkable: the rows the answer quotes, sent as tool results or retrieved documents, one conversation per Application.
+
 ## [0.1.4] - 2026-12-16
 
 ### Added
