@@ -4,12 +4,15 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-18
+
 ### Added
 
 - `configure(dry_run=True)` builds and masks every turn, then keeps it in the process. Nothing is sent and no key is needed, and the delivery result says `dry_run`.
 - `configure(on_payload=...)` receives a copy of each turn exactly as it leaves the process, after every masking rule, for review or an audit copy. `write_payload_file(path)` saves the latest one, and `emet-cli payload` prints it.
 - The delivery result counts what each masking rule replaced in the turn, under `masking`.
 - The README says what each masking rule costs in checking.
+- `emet_sdk.tool_call(name, arguments, call_id=...)` records a tool your own code runs, so Emet can check answers against its result. Call `result()` on what the block gives you; an exception marks the call failed and is raised as usual. The README lists what makes a turn checkable: the rows the answer quotes, sent as tool results or retrieved documents, one conversation per Application.
 
 ### Fixed
 
@@ -18,12 +21,6 @@ All notable changes to this project are documented here. The format follows [Kee
 - A call is final only when every finish reason it recorded is a normal end, so a response with one output cut off at the token limit is never sent as the final answer.
 - Anthropic spans carry their finish reason, such as `end_turn` or `max_tokens`. A finish reason sent as one string rather than a list is read whole, and an empty one counts as none.
 - A masking rule that rewrites a finish reason, such as a client alias "Stop", no longer keeps every answer from being final. The reason is still sent masked.
-
-## [0.2.0] - 2026-12-18
-
-### Added
-
-- `emet_sdk.tool_call(name, arguments, call_id=...)` records a tool your own code runs, so Emet can check answers against its result. Call `result()` on what the block gives you; an exception marks the call failed and is raised as usual. The README lists what makes a turn checkable: the rows the answer quotes, sent as tool results or retrieved documents, one conversation per Application.
 
 ## [0.1.4] - 2026-12-16
 
