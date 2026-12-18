@@ -7,6 +7,7 @@ import copy
 import json
 import logging
 import os
+import secrets
 import threading
 from collections.abc import Callable
 from uuid import UUID
@@ -40,6 +41,7 @@ _lock = threading.Lock()
 _processor: EmetSpanProcessor | None = None
 _worker: Worker | None = None
 _reports: Reports | None = None
+_dry_run = False
 _said_off = False
 _said_bad_endpoint = False
 _said_bad_provider = False
@@ -63,7 +65,9 @@ class _Pipeline:
         self._endpoint = endpoint
         self._redaction = redaction
         masking_key = redaction.key.decode("utf-8", "replace") if redaction is not None and redaction.key else ""
-        self._secrets = tuple(secret for secret in (key, masking_key) if secret)
+        # A dry run without a key still hashes masked ids with a secret, so a saved payload cannot be reversed
+        app_secret = key or (secrets.token_urlsafe(32) if dry_run else "")
+        self._secrets = tuple(secret for secret in (app_secret, masking_key) if secret)
         self._service_name = service_name
         self._on_delivery = on_delivery
         self._on_payload = on_payload
@@ -101,8 +105,8 @@ class _Pipeline:
         if self._on_payload is not None:
             try:
                 self._on_payload(copy.deepcopy(envelope))
-            except Exception:
-                logger.exception("Emet's on_payload callback failed")
+            except Exception as error:  # noqa: BLE001  (its message may quote the payload)
+                logger.warning("Emet's on_payload callback raised %s", type(error).__name__)
         result = (
             new_result("dry_run", "dry_run", envelope["trace_id"]) if self._dry_run else self._sender.send(envelope)
         )
@@ -168,10 +172,10 @@ def configure(
     endpoint is for testing against Emet on this machine; without it, EMET_ENDPOINT is used, then production.
     redaction masks what leaves the process, on top of the secret redaction every turn gets; the EMET_HIDE_*
     variables can add hiding to it. A turn its mask function fails on is skipped, never sent unmasked.
-    on_payload receives a copy of each turn exactly as it would leave the process, after every masking rule.
+    on_payload receives a copy of each turn after every masking rule, before it is split into batches and sent.
     dry_run builds and masks each turn but never sends it, and needs no key.
     """
-    global _processor, _worker, _reports, _said_off, _said_bad_endpoint, _said_bad_provider
+    global _processor, _worker, _reports, _dry_run, _said_off, _said_bad_endpoint, _said_bad_provider
     # An explicit bad endpoint raises here, before anything is installed
     origin, source = resolve_endpoint(endpoint, None) if endpoint is not None else (DEFAULT_ENDPOINT, "")
     try:
@@ -235,7 +239,7 @@ def configure(
             logger.exception("Emet is off: the app's tracer provider refused its span processor")
             return
         _turn._listeners.append(processor)  # pyright: ignore[reportPrivateUsage]
-        _processor, _worker, _reports = processor, worker, reports
+        _processor, _worker, _reports, _dry_run = processor, worker, reports, dry_run
         if dry_run:
             logger.warning(DRY_RUN_MESSAGE)
         elif origin != DEFAULT_ENDPOINT:
@@ -288,6 +292,8 @@ def _readable() -> Reports | ReportResult:
     reports, worker = _reports, _worker
     if reports is None or worker is None:
         return ReportResult("not_sent", "emet_off")
+    if _dry_run:
+        return ReportResult("not_sent", "dry_run")
     if worker.on_own_thread():
         # Called from on_delivery: waiting here would hold up every turn still to be sent
         return ReportResult("unavailable", "sdk_thread")

@@ -70,3 +70,14 @@ def test_a_failed_write_leaves_no_temp_file(tmp_path: Path, monkeypatch: pytest.
     monkeypatch.setattr(os, "replace", fail)
     emet_sdk.write_delivery_file(tmp_path / "last-delivery.json")(new_result("sent"))
     assert os.listdir(tmp_path) == []
+
+
+def test_a_symlink_at_the_path_is_replaced_not_followed(tmp_path: Path) -> None:
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep")
+    link = tmp_path / "last-payload.json"
+    link.symlink_to(victim)
+    emet_sdk.write_payload_file(link)({"trace_id": "abc", "spans": []})
+    assert victim.read_text() == "keep"
+    assert not link.is_symlink()
+    assert json.loads(link.read_text())["trace_id"] == "abc"

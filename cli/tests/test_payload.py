@@ -43,3 +43,16 @@ def test_check_last_explains_a_dry_run() -> None:
     what, fix = _explain(new_result("dry_run", trace_id="abc"), "abc")
     assert what.startswith("Not sent: dry run")
     assert "dry_run=True" in fix
+
+
+def test_a_symlinked_payload_is_not_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    secret = tmp_path / "credentials.json"
+    secret.write_text('{"token": "do-not-print"}')
+    (tmp_path / ".emet").mkdir()
+    (tmp_path / ".emet" / "last-payload.json").symlink_to(secret)
+    monkeypatch.chdir(tmp_path)
+    assert main(["payload"]) == 1
+    captured = capsys.readouterr()
+    assert "do-not-print" not in captured.out + captured.err

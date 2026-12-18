@@ -72,7 +72,8 @@ def write_payload_file(path: str | os.PathLike[str]) -> Callable[[Payload], None
 
 
 def _json_writer(path: str | os.PathLike[str]) -> Callable[[dict[str, Any]], None]:
-    target = Path(path).resolve()
+    # Not resolve(): a symlink planted at the path is replaced, never followed
+    target = Path(os.path.abspath(path))
 
     def write(result: dict[str, Any]) -> None:
         try:

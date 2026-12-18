@@ -212,7 +212,7 @@ Numbers, dates and metric names are left alone, because Emet checks them. The sa
 
 ### See what leaves before anything is sent
 
-`dry_run=True` builds and masks every turn as usual, then keeps it in the process: nothing is sent, and no key is needed. `on_payload` receives a copy of each turn exactly as it would leave, after every rule, so a security reviewer can read the bytes before turning sending on, or keep an audit copy once it is on.
+`dry_run=True` builds and masks every turn as usual, then keeps it in the process: nothing is sent, and no key is needed. `on_payload` receives a copy of each turn exactly as it would leave, after every rule and before it is split into batches, so a security reviewer can read the bytes before turning sending on, or keep an audit copy once it is on.
 
 ```python
 emet_sdk.configure(
