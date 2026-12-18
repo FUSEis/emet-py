@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- `configure(dry_run=True)` builds and masks every turn, then keeps it in the process. Nothing is sent and no key is needed, and the delivery result says `dry_run`.
+- `configure(on_payload=...)` receives a copy of each turn exactly as it leaves the process, after every masking rule, for review or an audit copy. `write_payload_file(path)` saves the latest one, and `emet-cli payload` prints it.
+- The delivery result counts what each masking rule replaced in the turn, under `masking`.
+- The README says what each masking rule costs in checking.
+
 ### Fixed
 
 - A turn's final answer is picked by whether the model ended normally in its own provider's words. The SDK reads the finish reason from `gen_ai.response.finish_reasons`, then from `anthropic.message.stop_reason`, where the Anthropic SDK records it, then from the output message, and counts `stop`, `end_turn` and `stop_sequence` as normal, in any case. A Claude answer cut off at `max_tokens`, refused or paused is no longer sent as the final answer, so Emet reports the turn incomplete instead of checking part of an answer as if it were whole. Claude answers keep their final answer once the Anthropic SDK fills `gen_ai.response.finish_reasons`.

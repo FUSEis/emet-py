@@ -185,6 +185,8 @@ def _last(root: Path, now: datetime) -> dict[str, Any]:
 
 def _explain(result: dict[str, Any], trace: str, endpoint: str = "") -> tuple[str, str]:
     status, reason, code = result.get("status"), result.get("reason", ""), result.get("code", "")
+    if status == "dry_run":
+        return f"Not sent: dry run is on, so {trace} was built and kept in your app.", "Remove dry_run=True to send."
     if status == "skipped":
         what, fix = SKIPPED.get(reason, (f"The SDK skipped the turn ({reason}).", REPORT_IT))
         return f"Not sent: {what}", fix

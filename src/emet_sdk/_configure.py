@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import atexit
+import copy
 import json
 import logging
 import os
+import secrets
 import threading
 from collections.abc import Callable
 from uuid import UUID
@@ -14,8 +16,8 @@ from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 
 from emet_sdk import _turn
-from emet_sdk._delivery import DeliveryResult, captured, new_result
-from emet_sdk._envelope import TurnSkipped, build_envelope
+from emet_sdk._delivery import DeliveryResult, Payload, captured, new_result
+from emet_sdk._envelope import TurnSkipped, build_envelope, masking_counts
 from emet_sdk._masking import Redaction, from_environment
 from emet_sdk._processor import CapturedTurn, EmetSpanProcessor
 from emet_sdk._report import ReportResult, Reports
@@ -32,12 +34,14 @@ NO_EVIDENCE = (
     "https://github.com/FUSEis/emet-py#send-context-from-the-prompt-as-evidence"
 )
 OFF_MESSAGE = f"Emet is off: {KEY_VARIABLE} is not set. Create a key for your Application in Emet and set it."
+DRY_RUN_MESSAGE = "Emet is in dry run: each turn is built and masked, then kept in this process. Nothing is sent."
 EXIT_FLUSH_SECONDS = 5.0
 
 _lock = threading.Lock()
 _processor: EmetSpanProcessor | None = None
 _worker: Worker | None = None
 _reports: Reports | None = None
+_dry_run = False
 _said_off = False
 _said_bad_endpoint = False
 _said_bad_provider = False
@@ -53,15 +57,21 @@ class _Pipeline:
         service_name: str | None,
         on_delivery: Callable[[DeliveryResult], None] | None,
         redaction: Redaction | None = None,
+        on_payload: Callable[[Payload], None] | None = None,
+        dry_run: bool = False,
     ) -> None:
         self._sender = sender
         self._reports = reports
         self._endpoint = endpoint
         self._redaction = redaction
         masking_key = redaction.key.decode("utf-8", "replace") if redaction is not None and redaction.key else ""
-        self._secrets = (key, masking_key) if masking_key else (key,)
+        # A dry run without a key still hashes masked ids with a secret, so a saved payload cannot be reversed
+        app_secret = key or (secrets.token_urlsafe(32) if dry_run else "")
+        self._secrets = tuple(secret for secret in (app_secret, masking_key) if secret)
         self._service_name = service_name
         self._on_delivery = on_delivery
+        self._on_payload = on_payload
+        self._dry_run = dry_run
         self._last_outcome: tuple[object, ...] | None = None
 
     def handle(self, turn: CapturedTurn) -> DeliveryResult:
@@ -92,7 +102,16 @@ class _Pipeline:
                 logger.warning("Emet's mask function did not return the envelope; the turn was not sent")
                 return new_result("skipped", "mask_failed")
             envelope = masked
-        return self._sender.send(envelope)
+        if self._on_payload is not None:
+            try:
+                self._on_payload(copy.deepcopy(envelope))
+            except Exception as error:  # noqa: BLE001  (its message may quote the payload)
+                logger.warning("Emet's on_payload callback raised %s", type(error).__name__)
+        result = (
+            new_result("dry_run", "dry_run", envelope["trace_id"]) if self._dry_run else self._sender.send(envelope)
+        )
+        result["masking"] = masking_counts(envelope)
+        return result
 
     def deliver(self, result: DeliveryResult) -> None:
         outcome = (
@@ -115,7 +134,9 @@ class _Pipeline:
 
     def _log(self, result: DeliveryResult) -> None:
         trace_id, reason = result["trace_id"], result["reason"]
-        if result["status"] == "skipped":
+        if result["status"] == "dry_run":
+            logger.info("Emet built turn %s and did not send it: dry run", trace_id)
+        elif result["status"] == "skipped":
             logger.warning("Emet skipped a turn: %s", reason)
         elif result["status"] == "stopped":
             detail = f"{reason} ({result['code']})" if result["code"] else reason
@@ -138,6 +159,8 @@ def configure(
     on_delivery: Callable[[DeliveryResult], None] | None = None,
     endpoint: str | None = None,
     redaction: Redaction | None = None,
+    on_payload: Callable[[Payload], None] | None = None,
+    dry_run: bool = False,
 ) -> None:
     """Adds Emet to the global TracerProvider, creating an SDK provider when the app has none.
 
@@ -149,8 +172,10 @@ def configure(
     endpoint is for testing against Emet on this machine; without it, EMET_ENDPOINT is used, then production.
     redaction masks what leaves the process, on top of the secret redaction every turn gets; the EMET_HIDE_*
     variables can add hiding to it. A turn its mask function fails on is skipped, never sent unmasked.
+    on_payload receives a copy of each turn after every masking rule, before it is split into batches and sent.
+    dry_run builds and masks each turn but never sends it, and needs no key.
     """
-    global _processor, _worker, _reports, _said_off, _said_bad_endpoint, _said_bad_provider
+    global _processor, _worker, _reports, _dry_run, _said_off, _said_bad_endpoint, _said_bad_provider
     # An explicit bad endpoint raises here, before anything is installed
     origin, source = resolve_endpoint(endpoint, None) if endpoint is not None else (DEFAULT_ENDPOINT, "")
     try:
@@ -175,7 +200,7 @@ def configure(
                     )
                 return
         key = os.environ.get(KEY_VARIABLE, "").strip()
-        if not key:
+        if not key and not dry_run:
             if not _said_off:
                 _said_off = True
                 logger.warning(OFF_MESSAGE)
@@ -196,7 +221,9 @@ def configure(
                 )
             return
         reports = Reports(origin, key)
-        pipeline = _Pipeline(Sender(origin, key), reports, origin, key, service_name, on_delivery, redaction)
+        pipeline = _Pipeline(
+            Sender(origin, key), reports, origin, key, service_name, on_delivery, redaction, on_payload, dry_run
+        )
         worker = Worker(pipeline.handle, pipeline.deliver)
 
         def submit(turn: CapturedTurn) -> None:
@@ -212,8 +239,10 @@ def configure(
             logger.exception("Emet is off: the app's tracer provider refused its span processor")
             return
         _turn._listeners.append(processor)  # pyright: ignore[reportPrivateUsage]
-        _processor, _worker, _reports = processor, worker, reports
-        if origin != DEFAULT_ENDPOINT:
+        _processor, _worker, _reports, _dry_run = processor, worker, reports, dry_run
+        if dry_run:
+            logger.warning(DRY_RUN_MESSAGE)
+        elif origin != DEFAULT_ENDPOINT:
             # A local endpoint left in a deployed app would lose every turn as unreachable
             logger.warning(
                 "Emet sends turns to %s, not production (set by %s). Remove it to send to production.", origin, source
@@ -263,6 +292,8 @@ def _readable() -> Reports | ReportResult:
     reports, worker = _reports, _worker
     if reports is None or worker is None:
         return ReportResult("not_sent", "emet_off")
+    if _dry_run:
+        return ReportResult("not_sent", "dry_run")
     if worker.on_own_thread():
         # Called from on_delivery: waiting here would hold up every turn still to be sent
         return ReportResult("unavailable", "sdk_thread")
