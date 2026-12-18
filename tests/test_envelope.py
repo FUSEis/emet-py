@@ -301,7 +301,10 @@ CUT_OFF = json.dumps([{"role": "assistant", "finish_reason": "length", "parts": 
         ({"anthropic.message.stop_reason": "refusal"}, "refusal", False),
         ({"anthropic.message.stop_reason": "pause_turn"}, "pause_turn", False),
         ({"gen_ai.response.finish_reasons": ("length",), "anthropic.message.stop_reason": "end_turn"}, "length", False),
-        ({"anthropic.message.stop_reason": "end_turn", "gen_ai.output.messages": CUT_OFF}, "end_turn", True),
+        # Any recorded reason that is not a normal end keeps the call from being final
+        ({"anthropic.message.stop_reason": "end_turn", "gen_ai.output.messages": CUT_OFF}, "end_turn", False),
+        ({"gen_ai.response.finish_reasons": ("stop", "length")}, "stop", False),
+        ({"gen_ai.response.finish_reasons": ("stop", "stop")}, "stop", True),
     ],
 )
 def test_only_a_call_that_ended_normally_is_the_final_output(

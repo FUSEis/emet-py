@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - A turn's final answer is picked by whether the model ended normally in its own provider's words. The SDK reads the finish reason from `gen_ai.response.finish_reasons`, then from `anthropic.message.stop_reason`, where the Anthropic SDK records it, then from the output message, and counts `stop`, `end_turn` and `stop_sequence` as normal, in any case. A Claude answer cut off at `max_tokens`, refused or paused is no longer sent as the final answer, so Emet reports the turn incomplete instead of checking part of an answer as if it were whole. Claude answers keep their final answer once the Anthropic SDK fills `gen_ai.response.finish_reasons`.
 - A streamed OpenAI answer cut off at the token limit is no longer sent as the final answer either: the reason is read from its output message, since OpenAI's instrumentation leaves the span attribute out of a stream.
+- A call is final only when every finish reason it recorded is a normal end, so a response with one output cut off at the token limit is never sent as the final answer.
 - Anthropic spans carry their finish reason, such as `end_turn` or `max_tokens`. A finish reason sent as one string rather than a list is read whole, and an empty one counts as none.
 - A masking rule that rewrites a finish reason, such as a client alias "Stop", no longer keeps every answer from being final. The reason is still sent masked.
 

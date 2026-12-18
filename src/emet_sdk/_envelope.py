@@ -517,16 +517,21 @@ def _finish_reason(attrs: Mapping[str, Any]) -> str | None:
 
 def _finish_reasons(attrs: Mapping[str, Any]) -> Iterator[Any]:
     reasons = attrs.get("gen_ai.response.finish_reasons")
-    yield reasons[0] if isinstance(reasons, Sequence) and not isinstance(reasons, str) and reasons else reasons
+    if isinstance(reasons, Sequence) and not isinstance(reasons, str):
+        yield from reasons
+    else:
+        yield reasons
     yield attrs.get("anthropic.message.stop_reason")
     messages = _decode(attrs.get("gen_ai.output.messages"))
     if isinstance(messages, list):
         yield from (m.get("finish_reason") for m in messages if isinstance(m, dict))
 
 
-def _ended_normally(reason: str | None) -> bool:
+def _ended_normally(attrs: Mapping[str, Any]) -> bool:
+    """Whether every reason the call recorded is a normal end, so one cut-off output keeps it from being final."""
     # No recorded reason counts as normal, or a library that records none would never have a final answer
-    return reason is None or reason.strip().lower() in NORMAL_FINISHES
+    reasons = [r for r in _finish_reasons(attrs) if isinstance(r, str) and r.strip()]
+    return all(r.strip().lower() in NORMAL_FINISHES for r in reasons)
 
 
 def _mark_final_output(spans: list[dict[str, Any]], ends: dict[str, int], attrs: dict[str, Mapping[str, Any]]) -> None:
@@ -536,7 +541,7 @@ def _mark_final_output(spans: list[dict[str, Any]], ends: dict[str, int], attrs:
         return
     last = max(models, key=lambda s: ends.get(s["span_id"], 0))
     # The reason as recorded, since masking may rewrite the one the envelope carries
-    if last["status"] != "ok" or not _ended_normally(_finish_reason(attrs.get(last["span_id"], {}))):
+    if last["status"] != "ok" or not _ended_normally(attrs.get(last["span_id"], {})):
         return
     parts = [p for m in last.get("payload", {}).get("output_messages", []) for p in m.get("parts", [])]
     if any(p.get("type") == "tool_call" for p in parts):
