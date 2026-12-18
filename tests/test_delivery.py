@@ -26,6 +26,7 @@ def test_every_result_has_the_same_keys() -> None:
         "batches_not_sent",
         "unattributed",
         "late",
+        "masking",
         "late_after_retry",
         "no_evidence",
         "gaps",

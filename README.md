@@ -210,13 +210,37 @@ emet_sdk.configure(
 
 Numbers, dates and metric names are left alone, because Emet checks them. The same rules also run on the conversation id, the session id and the resource, such as `service_name`; a masked id gets a keyed hash of the real one, so two conversations never merge into one; the `tenant_ref` is sent as given, because Emet matches it to a Team. The agent's answer goes through `terms`, `patterns`, `pii` and `fields`, but is never hidden: it is what Emet checks. Each turn tells Emet which rules ran and how often, and how many of the `hide_tools` it called (`emet.masking`), never what they matched. Past 4 KiB, your pattern names are counted together as `pattern`, so the turn stays within Emet's limits; for the same reason a pattern cannot be named after a built-in rule (`pattern`, `term`, `secret`, `field`, `secret_field`, `email`) or start with `hidden:`, which the hiding counts use.
 
+### See what leaves before anything is sent
+
+`dry_run=True` builds and masks every turn as usual, then keeps it in the process: nothing is sent, and no key is needed. `on_payload` receives a copy of each turn exactly as it would leave, after every rule, so a security reviewer can read the bytes before turning sending on, or keep an audit copy once it is on.
+
+```python
+emet_sdk.configure(
+    redaction=redaction,
+    dry_run=True,
+    on_payload=emet_sdk.write_payload_file(".emet/last-payload.json"),
+)
+```
+
+`uvx emet-cli payload` prints the last one. The file holds the turn's content after masking, so keep it out of git; `emet-cli init` already ignores `.emet/`. Each delivery result also counts what every rule replaced in that turn, under `masking`, such as `{"term": 4, "email": 1}`.
+
+### What masking costs
+
+Emet checks an answer against the evidence the agent saw, so every rule trades some checking for privacy:
+
+- **Hidden tool results and retrieval documents** cannot be checked against. Claims that rest on them are reported as unverifiable with the reason `evidence_withheld`, never as fabricated.
+- **Hiding `user_messages`** weakens the check that the answer fits what was asked.
+- **A client behind a placeholder** cannot be checked against the web, since Emet never sees the name. Numbers, dates and metric names stay checkable, because they are left alone.
+- **Placeholders are keyed, not encrypted.** With a short client list, anyone holding the key could test guesses, so keep it in your secret manager.
+- **The `tenant_ref`** is sent as given, because Emet matches it to a Team: use an id, not a name.
+
 A security team can switch on hiding without a code change: `EMET_HIDE_TOOL_ARGUMENTS`, `EMET_HIDE_TOOL_RESULTS`, `EMET_HIDE_RETRIEVAL_DOCUMENTS`, `EMET_HIDE_USER_MESSAGES` and `EMET_HIDE_USER` set to `true` add to what the code hides, and never remove from it. An unknown `EMET_HIDE_*` name, or a value other than `true`, `false`, `1`, `0`, `yes`, `no`, `on` or `off`, logs an error and turns Emet off, so a typo never sends what it meant to hide and never stops your app.
 
 ## Reference
 
 | | |
 | --- | --- |
-| `configure(*, service_name=None, on_delivery=None, endpoint=None, redaction=None)` | Adds Emet to the global `TracerProvider`. Call once at startup; later calls do nothing. `service_name` names the app in Emet. `on_delivery` receives each turn's delivery result on the SDK's thread. `endpoint` takes only production or a localhost address, and any other value raises `ValueError` at startup; without one, the SDK uses `EMET_ENDPOINT`, then production. `redaction` masks your own data before it is sent. A tracer provider that cannot take a span processor turns Emet off, with one log line. |
+| `configure(*, service_name=None, on_delivery=None, endpoint=None, redaction=None, on_payload=None, dry_run=False)` | Adds Emet to the global `TracerProvider`. Call once at startup; later calls do nothing. `service_name` names the app in Emet. `on_delivery` receives each turn's delivery result on the SDK's thread. `on_payload` receives a copy of each turn as it leaves, and an error it raises is logged, never stops the turn. `dry_run` sends nothing and needs no key. `endpoint` takes only production or a localhost address, and any other value raises `ValueError` at startup; without one, the SDK uses `EMET_ENDPOINT`, then production. `redaction` masks your own data before it is sent. A tracer provider that cannot take a span processor turns Emet off, with one log line. |
 | `Redaction(*, hide=(), hide_tools=(), terms=None, patterns=None, pii=(), fields=(), mask=None, key=None)` | The masking rules, described under [Masking your own data before it is sent](#masking-your-own-data-before-it-is-sent). A rule that cannot work, such as `terms` without a key or a pattern that does not compile, raises `ValueError` when it is created, and a single string where a list belongs, such as `hide_tools="crm_lookup"`, raises `TypeError`. |
 | `turn(tenant_ref, conversation_id, user=None)` | A context manager or decorator, sync or async, around one turn of your agent. `tenant_ref` is the External ID of the Team in Emet; `conversation_id` is your app's own thread id; `user` is who asked. It takes strings, integers and UUIDs, such as `thread.id` from your database; a value of any other type counts as missing. An empty or `None` `tenant_ref` or `conversation_id` never raises: the agent runs as usual and the turn is reported as skipped. |
 | `report(turn, *, timeout) -> ReportResult` | Waits up to `timeout` seconds for Emet's report on a turn. `turn` is what `with turn(...) as sent` gave, asked after the block has closed, or the `trace` of a delivery result. It blocks the calling thread and never raises. A turn marked with the decorator has no `sent` value, so read its report by `trace`. |
@@ -224,12 +248,13 @@ A security team can switch on hiding without a code change: `EMET_HIDE_TOOL_ARGU
 | `ReportResult` | `status`, `reason`, `trace` (Emet's id of the trace), `document` (the report as returned, or `None`) and `flagged`. |
 | `flush(timeout=10.0) -> bool` | Waits until every finished turn is sent; returns False when the timeout ran out first. Call it before a short-lived process exits. The SDK also flushes for up to 5 seconds at exit. |
 | `write_delivery_file(path)` | An `on_delivery` callback that saves the latest result to a file, for `emet-cli check --last`. Its folder must exist; it is never created for you. |
+| `write_payload_file(path)` | An `on_payload` callback that saves the latest turn as it left, for `emet-cli payload`. The same folder rule. |
 | `EMET_APPLICATION_KEY` | The key, read from the environment when `configure()` runs. |
 | `EMET_REDACTION_KEY` | The secret `terms` placeholders are keyed with, when `Redaction` is given no `key`. |
 | `EMET_HIDE_*` | Hiding a security team can add without a code change; see above. |
 | `EMET_ENDPOINT` | A localhost address to send to instead of production, for testing against Emet on your machine. `emet-cli login --endpoint` sets it. A value outside production and localhost turns Emet off, with one log line. |
 
-**The delivery result** reports each turn as `sent`, `stopped` or `skipped`, with the reason, the trace and conversation ids, span and batch counts, whether the turn matched a Team (`unattributed`) or arrived after Emet closed it (`late`), whether its conversation has anything to check the answer against (`no_evidence`), and any tools Emet found missing arguments or results. A turn is **captured** when it was sent whole, attributed, on time and with no gaps; `no_evidence` does not change that. The result never holds the key, the tenant, the user or any content.
+**The delivery result** reports each turn as `sent`, `stopped`, `skipped` or `dry_run`, with the reason, the trace and conversation ids, span and batch counts, whether the turn matched a Team (`unattributed`) or arrived after Emet closed it (`late`), whether its conversation has anything to check the answer against (`no_evidence`), any tools Emet found missing arguments or results, and how many values each masking rule replaced (`masking`). A turn is **captured** when it was sent whole, attributed, on time and with no gaps; `no_evidence` does not change that. The result never holds the key, the tenant, the user or any content.
 
 ## Compatibility
 

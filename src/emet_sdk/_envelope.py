@@ -187,6 +187,15 @@ def build_envelope(
     return envelope
 
 
+def masking_counts(envelope: dict[str, Any]) -> dict[str, int]:
+    """What each masking rule replaced in this turn, read from the emet.masking attribute Emet receives."""
+    spans: list[dict[str, Any]] = [s for s in envelope["spans"] if isinstance(s, dict)]
+    turn = next((s for s in spans if s.get("kind") == "turn"), {})
+    manifest = turn.get("attributes", {}).get("emet.masking")
+    counts = manifest.get("counts") if isinstance(manifest, dict) else None
+    return dict(counts) if isinstance(counts, dict) else {}
+
+
 def _attrs(span: ReadableSpan) -> Mapping[str, Any]:
     return span.attributes or {}
 

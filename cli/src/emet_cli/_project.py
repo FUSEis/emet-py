@@ -13,6 +13,7 @@ ENV_FILE = ".env"
 EMET_DIR = ".emet"
 KEY_FILE = f"{EMET_DIR}/key.json"
 DELIVERY_FILE = f"{EMET_DIR}/last-delivery.json"
+PAYLOAD_FILE = f"{EMET_DIR}/last-payload.json"
 PROJECT_MARKERS = ("pyproject.toml", "requirements.txt", "requirements.in", "setup.py", "setup.cfg")
 SKIP_DIRS = frozenset({".git", ".venv", "venv", "env", "node_modules", "__pycache__", ".emet", "build", "dist", ".tox"})
 

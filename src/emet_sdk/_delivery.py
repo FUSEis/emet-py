@@ -18,6 +18,8 @@ GAP_KEYS = ("missing_tool_arguments", "missing_tool_results", "conflicting_final
 
 # Never holds the key, tenant_ref, conversation id, user, or any request or response body
 DeliveryResult = dict[str, Any]
+# One turn exactly as it leaves the process
+Payload = dict[str, Any]
 
 
 def new_result(status: str, reason: str = "", trace_id: str = "") -> DeliveryResult:
@@ -39,6 +41,7 @@ def new_result(status: str, reason: str = "", trace_id: str = "") -> DeliveryRes
         "late_after_retry": False,
         "no_evidence": False,
         "gaps": {key: [] for key in GAP_KEYS},
+        "masking": {},
     }
 
 
@@ -57,9 +60,21 @@ def write_delivery_file(path: str | os.PathLike[str]) -> Callable[[DeliveryResul
     The path is resolved now, against the working directory. Its folder must exist and is never created here, so a
     deployed app without it writes nothing. Write errors are ignored.
     """
+    return _json_writer(path)
+
+
+def write_payload_file(path: str | os.PathLike[str]) -> Callable[[Payload], None]:
+    """Returns an on_payload callback that writes each turn's payload to path, for `emet-cli payload`.
+
+    The same rules as write_delivery_file. The file holds the turn's content after masking, so keep it out of git.
+    """
+    return _json_writer(path)
+
+
+def _json_writer(path: str | os.PathLike[str]) -> Callable[[dict[str, Any]], None]:
     target = Path(path).resolve()
 
-    def write(result: DeliveryResult) -> None:
+    def write(result: dict[str, Any]) -> None:
         try:
             fd, temp = tempfile.mkstemp(dir=target.parent, prefix=".emet-", suffix=".tmp")
             try:
@@ -70,6 +85,6 @@ def write_delivery_file(path: str | os.PathLike[str]) -> Callable[[DeliveryResul
                 Path(temp).unlink(missing_ok=True)
                 raise
         except OSError as error:
-            logger.debug("Emet could not write the delivery file: %s", error.strerror)
+            logger.debug("Emet could not write %s: %s", target.name, error.strerror)
 
     return write

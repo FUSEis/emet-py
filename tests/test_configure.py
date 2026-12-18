@@ -625,3 +625,91 @@ def test_a_conversation_without_evidence_is_logged_with_both_fixes(
     # Logged when the outcome changes, like any other problem
     assert caplog.text.count("cannot check it") == 1
     assert "execute_tool" in caplog.text and "retrieval span" in caplog.text
+
+
+def test_on_payload_sees_exactly_what_is_sent(posts: list[dict[str, Any]]) -> None:
+    payloads: list[dict[str, Any]] = []
+    redaction = emet_sdk.Redaction(pii=["email"])
+    emet_sdk.configure(redaction=redaction, on_payload=payloads.append)
+    chat_turn("write to ada@acme.example")
+    assert emet_sdk.flush(5)
+    [payload] = payloads
+    [post] = posts
+    by_id = {s["span_id"]: s for s in post["batch"]["spans"]}
+    assert {s["span_id"]: s for s in payload["spans"]} == by_id
+    assert "ada@" not in json.dumps(payload)
+
+
+def test_on_payload_cannot_change_what_is_sent(posts: list[dict[str, Any]]) -> None:
+    def tamper(payload: dict[str, Any]) -> None:
+        payload["spans"].clear()
+
+    emet_sdk.configure(on_payload=tamper)
+    chat_turn()
+    assert emet_sdk.flush(5)
+    assert posts[0]["batch"]["spans"]
+
+
+def test_a_failing_on_payload_still_sends_the_turn(
+    posts: list[dict[str, Any]], caplog: pytest.LogCaptureFixture
+) -> None:
+    def fail(payload: dict[str, Any]) -> None:
+        raise RuntimeError("audit store down")
+
+    emet_sdk.configure(on_payload=fail)
+    chat_turn()
+    assert emet_sdk.flush(5)
+    assert posts
+    assert "on_payload callback failed" in caplog.text
+
+
+def test_dry_run_sends_nothing_and_needs_no_key(
+    monkeypatch: pytest.MonkeyPatch, posts: list[dict[str, Any]], caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv("EMET_APPLICATION_KEY")
+    payloads: list[dict[str, Any]] = []
+    results: list[DeliveryResult] = []
+    caplog.set_level(logging.INFO, "emet_sdk")
+    emet_sdk.configure(dry_run=True, on_payload=payloads.append, on_delivery=results.append)
+    with emet_sdk.turn("team", "thread-1") as sent, trace.get_tracer("test").start_as_current_span("chat") as span:
+        span.set_attribute("gen_ai.operation.name", "chat")
+    assert emet_sdk.flush(5)
+    assert posts == []
+    assert len(payloads) == 1
+    assert [(r["status"], r["trace_id"]) for r in results] == [("dry_run", payloads[0]["trace_id"])]
+    assert _configure.DRY_RUN_MESSAGE in caplog.text
+    assert _configure.OFF_MESSAGE not in caplog.text
+    result = emet_sdk.report(sent, timeout=0)
+    assert (result.status, result.reason) == ("not_sent", "dry_run")
+
+
+def test_dry_run_opens_no_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("dry run opened a connection")
+
+    monkeypatch.setattr("socket.socket.connect", refuse)
+    monkeypatch.setattr("socket.create_connection", refuse)
+    results: list[DeliveryResult] = []
+    emet_sdk.configure(dry_run=True, on_delivery=results.append)
+    chat_turn()
+    assert emet_sdk.flush(5)
+    assert [r["status"] for r in results] == ["dry_run"]
+
+
+def test_the_delivery_result_counts_what_each_rule_masked(posts: list[dict[str, Any]]) -> None:
+    results: list[DeliveryResult] = []
+    redaction = emet_sdk.Redaction(terms={"acme": ["Acme"]}, pii=["email"], key=MASKING_KEY)
+    emet_sdk.configure(redaction=redaction, on_delivery=results.append)
+    chat_turn("Acme and Acme again, write to ada@acme.example")
+    assert emet_sdk.flush(5)
+    [result] = results
+    assert result["masking"]["term"] >= 2
+    assert result["masking"]["email"] >= 1
+
+
+def test_without_redaction_the_delivery_result_counts_nothing(posts: list[dict[str, Any]]) -> None:
+    results: list[DeliveryResult] = []
+    emet_sdk.configure(on_delivery=results.append)
+    chat_turn()
+    assert emet_sdk.flush(5)
+    assert results[0]["masking"] == {}
