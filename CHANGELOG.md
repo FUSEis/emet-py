@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-18
+
 ### Added
 
 - `emet_sdk.tool_call(name, arguments, call_id=...)` records a tool your own code runs, so Emet can check answers against its result. Call `result()` on what the block gives you; an exception marks the call failed and is raised as usual. The README lists what makes a turn checkable: the rows the answer quotes, sent as tool results or retrieved documents, one conversation per Application.
@@ -89,7 +91,8 @@ The first release.
 - `flush()` waits for finished turns to be sent, and runs for up to 5 seconds at exit.
 - Secrets are redacted from every string, the Emet key included, the system prompt is sent as a SHA-256 hash, inline files and images are replaced by their type, size and digest, and a failed call sends its error message without the stack trace.
 
-[Unreleased]: https://github.com/FUSEis/emet-py/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/FUSEis/emet-py/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/FUSEis/emet-py/compare/v0.1.4...v0.2.0
 [0.1.4]: https://github.com/FUSEis/emet-py/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/FUSEis/emet-py/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/FUSEis/emet-py/compare/v0.1.1...v0.1.2
