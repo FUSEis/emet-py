@@ -8,6 +8,7 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import SpanContext, Status, StatusCode
 
+from emet_sdk import Redaction
 from emet_sdk._envelope import TurnSkipped, build_envelope
 from emet_sdk._ids import identifier
 from emet_sdk._processor import CapturedTurn
@@ -273,6 +274,83 @@ def test_the_final_output_uses_exact_end_times() -> None:
     envelope = build_envelope(turn_of(span(1, None, "agent", op("invoke_agent")), first, second))
     assert envelope is not None
     assert [s.get("is_final_output", False) for s in envelope["spans"][1:]] == [False, True]
+
+
+ANSWER = json.dumps([{"role": "assistant", "parts": [{"type": "text", "content": "Hi"}]}])
+CUT_OFF = json.dumps([{"role": "assistant", "finish_reason": "length", "parts": [{"type": "text", "content": "Hi"}]}])
+
+
+@pytest.mark.parametrize(
+    ("attributes", "reason", "final"),
+    [
+        ({}, None, True),
+        ({"gen_ai.response.finish_reasons": ("stop",)}, "stop", True),
+        # Gemini's spelling
+        ({"gen_ai.response.finish_reasons": ("STOP",)}, "STOP", True),
+        # What Anthropic's SDK sends once it fills the convention's attribute
+        ({"gen_ai.response.finish_reasons": ("end_turn",)}, "end_turn", True),
+        ({"gen_ai.response.finish_reasons": ("max_tokens",)}, "max_tokens", False),
+        ({"gen_ai.response.finish_reasons": "stop"}, "stop", True),
+        ({"gen_ai.response.finish_reasons": (" End_Turn ",)}, " End_Turn ", True),
+        # An empty reason is no reason, so the next source decides
+        ({"gen_ai.response.finish_reasons": ("",), "anthropic.message.stop_reason": "end_turn"}, "end_turn", True),
+        # Where Anthropic's SDK records it today
+        ({"anthropic.message.stop_reason": "end_turn"}, "end_turn", True),
+        ({"anthropic.message.stop_reason": "stop_sequence"}, "stop_sequence", True),
+        ({"anthropic.message.stop_reason": "max_tokens"}, "max_tokens", False),
+        ({"anthropic.message.stop_reason": "refusal"}, "refusal", False),
+        ({"anthropic.message.stop_reason": "pause_turn"}, "pause_turn", False),
+        ({"gen_ai.response.finish_reasons": ("length",), "anthropic.message.stop_reason": "end_turn"}, "length", False),
+        ({"anthropic.message.stop_reason": "end_turn", "gen_ai.output.messages": CUT_OFF}, "end_turn", True),
+    ],
+)
+def test_only_a_call_that_ended_normally_is_the_final_output(
+    attributes: dict[str, Any], reason: str | None, final: bool
+) -> None:
+    attributes = op("chat", **{"gen_ai.output.messages": ANSWER, **attributes})
+    model = build_envelope(turn_of(span(1, None, "chat", attributes)))["spans"][1]
+    assert model.get("finish_reason") == reason
+    assert model.get("is_final_output", False) is final
+
+
+def test_a_stream_cut_off_is_read_from_its_output_message() -> None:
+    # OpenAI's instrumentation leaves the span attribute out of a stream, so only the message says it was cut off
+    model = build_envelope(turn_of(span(1, None, "chat", op("chat", **{"gen_ai.output.messages": CUT_OFF}))))["spans"][
+        1
+    ]
+    assert model["finish_reason"] == "length"
+    assert "is_final_output" not in model
+
+
+def test_a_call_that_asks_for_a_tool_is_not_the_final_output() -> None:
+    # Gemini ends such a call with STOP
+    output = json.dumps(
+        [{"role": "assistant", "parts": [{"type": "tool_call", "id": "c1", "name": "get_spend", "arguments": {}}]}]
+    )
+    attributes = op("chat", **{"gen_ai.output.messages": output, "gen_ai.response.finish_reasons": ("STOP",)})
+    assert "is_final_output" not in build_envelope(turn_of(span(1, None, "chat", attributes)))["spans"][1]
+
+
+def test_masking_a_finish_reason_leaves_the_final_output() -> None:
+    attributes = op("chat", **{"gen_ai.output.messages": ANSWER, "gen_ai.response.finish_reasons": ("stop",)})
+    redaction = Redaction(terms={"Stop & Shop": ["Stop"]}, key="k" * 32)
+    model = build_envelope(turn_of(span(1, None, "chat", attributes)), redaction=redaction)["spans"][1]
+    assert model["finish_reason"] != "stop"
+    assert model["is_final_output"] is True
+
+
+@pytest.mark.parametrize(
+    ("name", "finals"),
+    [
+        ("anthropic_vertex_end_turn", [True]),
+        ("anthropic_vertex_max_tokens", [False]),
+        ("anthropic_vertex_stream_max_tokens", [False]),
+        ("anthropic_tool_turn", [False, True]),
+    ],
+)
+def test_recorded_anthropic_calls_pick_their_final_output(name: str, finals: list[bool]) -> None:
+    models = build_envelope(load_turn(read(name, "spans")))["spans"][1:]
+    assert [s.get("is_final_output", False) for s in models] == finals
 
 
 def test_a_status_description_never_carries_a_traceback() -> None:

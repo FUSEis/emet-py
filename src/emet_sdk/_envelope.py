@@ -8,7 +8,7 @@ import hashlib
 import hmac
 import json
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -56,6 +56,8 @@ ATTRIBUTE_PREFIXES = ("gen_ai.agent.", "gen_ai.request.", "gen_ai.output.type", 
 ATTRIBUTE_TEXT_MAX = 1024
 ATTRIBUTES_MAX_BYTES = 16384
 MEDIA_PART_TYPES = ("blob", "binary", "file", "image")
+# A model call that ended normally, in each provider's words: Anthropic and Bedrock say end_turn, Gemini STOP
+NORMAL_FINISHES = frozenset({"stop", "end_turn", "stop_sequence"})
 MAX_TOKENS = 2_147_483_647
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
@@ -140,7 +142,7 @@ def build_envelope(
         else:
             entry["parent_span_id"] = candidate_parent(span) or root_id
         out.append(entry)
-    _mark_final_output(out, {_span_id(s): _end(s) for s in candidates})
+    _mark_final_output(out, {_span_id(s): _end(s) for s in candidates}, {_span_id(s): _attrs(s) for s in candidates})
     enduser = _enduser(info.user, redaction, scrub)
     conversation_id = _masked_id(info.conversation_id, redaction, scrub, CONVERSATION_ID_MAX)
     if redaction is None:
@@ -292,9 +294,9 @@ def _span(
             count = _tokens(attrs.get(attribute))
             if count is not None:
                 entry[key] = count
-        reasons = attrs.get("gen_ai.response.finish_reasons")
-        if isinstance(reasons, Sequence) and reasons and isinstance(reasons[0], str):
-            entry["finish_reason"] = scrub.text(reasons[0])[:32]
+        reason = _finish_reason(attrs)
+        if reason is not None:
+            entry["finish_reason"] = scrub.text(reason)[:32]
     entry.update(_error(span, scrub, hide_error))
     attributes = _attributes(attrs, scrub)
     if attributes:
@@ -508,13 +510,33 @@ def _part(raw: dict[str, Any]) -> dict[str, Any]:
     return part
 
 
-def _mark_final_output(spans: list[dict[str, Any]], ends: dict[str, int]) -> None:
-    """Marks the turn's last model call as the final output when it succeeded and answered in text."""
+def _finish_reason(attrs: Mapping[str, Any]) -> str | None:
+    """Why a model call ended, as its library wrote it: in the convention's attribute, Anthropic's, or the message."""
+    return next((r for r in _finish_reasons(attrs) if isinstance(r, str) and r.strip()), None)
+
+
+def _finish_reasons(attrs: Mapping[str, Any]) -> Iterator[Any]:
+    reasons = attrs.get("gen_ai.response.finish_reasons")
+    yield reasons[0] if isinstance(reasons, Sequence) and not isinstance(reasons, str) and reasons else reasons
+    yield attrs.get("anthropic.message.stop_reason")
+    messages = _decode(attrs.get("gen_ai.output.messages"))
+    if isinstance(messages, list):
+        yield from (m.get("finish_reason") for m in messages if isinstance(m, dict))
+
+
+def _ended_normally(reason: str | None) -> bool:
+    # No recorded reason counts as normal, or a library that records none would never have a final answer
+    return reason is None or reason.strip().lower() in NORMAL_FINISHES
+
+
+def _mark_final_output(spans: list[dict[str, Any]], ends: dict[str, int], attrs: dict[str, Mapping[str, Any]]) -> None:
+    """Marks the turn's last model call as the final output when it ended normally and answered in text."""
     models = [s for s in spans if s["kind"] == "model"]
     if not models:
         return
     last = max(models, key=lambda s: ends.get(s["span_id"], 0))
-    if last["status"] != "ok" or last.get("finish_reason", "stop") != "stop":
+    # The reason as recorded, since masking may rewrite the one the envelope carries
+    if last["status"] != "ok" or not _ended_normally(_finish_reason(attrs.get(last["span_id"], {}))):
         return
     parts = [p for m in last.get("payload", {}).get("output_messages", []) for p in m.get("parts", [])]
     if any(p.get("type") == "tool_call" for p in parts):

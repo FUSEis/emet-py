@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +17,39 @@ from emet_sdk._turn import TurnInfo
 FIXTURES = Path(__file__).parent / "fixtures"
 BASE_TIME = 1_800_000_000_000_000_000
 FIXED_TRACE_ID = 0x0AF7651916CD43DD8448EB211C80319C
+# The app every recording comes from
+RESOURCE = {
+    "service.name": "support-agent",
+    "service.version": "1.4.0",
+    "deployment.environment.name": "development",
+    "telemetry.sdk.name": "opentelemetry",
+    "telemetry.sdk.language": "python",
+}
+
+
+def stable(spans: Iterable[ReadableSpan], values: Mapping[str, Any]) -> list[ReadableSpan]:
+    """Puts fixed values in place of those that change on every run, and the app's resource in place of the host's."""
+    out: list[ReadableSpan] = []
+    for span in spans:
+        attributes = {k: values.get(k, v) for k, v in (span.attributes or {}).items()}
+        events = [
+            type(e)(e.name, {k: values.get(k, v) for k, v in (e.attributes or {}).items()}, e.timestamp)
+            for e in span.events
+        ]
+        out.append(
+            ReadableSpan(
+                name=span.name,
+                context=span.context,
+                parent=span.parent,
+                resource=Resource(RESOURCE),
+                attributes=attributes,
+                events=events,
+                status=span.status,
+                start_time=span.start_time,
+                end_time=span.end_time,
+            )
+        )
+    return out
 
 
 def dump_spans(spans: Sequence[ReadableSpan], turn: dict[str, Any]) -> dict[str, Any]:
