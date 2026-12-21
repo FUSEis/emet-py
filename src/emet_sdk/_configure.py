@@ -35,6 +35,10 @@ NO_EVIDENCE = (
 )
 OFF_MESSAGE = f"Emet is off: {KEY_VARIABLE} is not set. Create a key for your Application in Emet and set it."
 DRY_RUN_MESSAGE = "Emet is in dry run: each turn is built and masked, then kept in this process. Nothing is sent."
+CREATED_PROVIDER_MESSAGE = (
+    "Emet created the app's TracerProvider at the first turn(), since none was set. OpenTelemetry keeps the first "
+    "one: set your own before the first turn, or it is ignored and its exporters receive nothing."
+)
 EXIT_FLUSH_SECONDS = 5.0
 
 _lock = threading.Lock()
@@ -153,6 +157,67 @@ class _Pipeline:
             logger.warning("Emet received turn %s, but %s", trace_id, "; ".join(problems))
 
 
+def _add_span_processor() -> Callable[[EmetSpanProcessor], object] | None:
+    """The global provider's add_span_processor, or None, said once, when it has none."""
+    global _said_bad_provider
+    provider = trace.get_tracer_provider()
+    # Not an isinstance check: Logfire's provider wraps the SDK's without subclassing it
+    add_span_processor = getattr(provider, "add_span_processor", None)
+    if callable(add_span_processor):
+        return add_span_processor
+    if not _said_bad_provider:
+        _said_bad_provider = True
+        logger.error(
+            "Emet is off: the app's tracer provider, %s, cannot take a span processor. "
+            "Set an opentelemetry.sdk.trace.TracerProvider before calling emet_sdk.configure().",
+            type(provider).__name__,
+        )
+    return None
+
+
+def _attach(add_span_processor: Callable[[EmetSpanProcessor], object], processor: EmetSpanProcessor) -> bool:
+    try:
+        add_span_processor(processor)
+    except Exception:
+        logger.exception("Emet is off: the app's tracer provider refused its span processor")
+        return False
+    return True
+
+
+class _AtFirstTurn:
+    """Adds the processor to the global provider when the first turn opens, for a configure() that ran before the
+    app set its provider. Creates an SDK provider only when the app still has none by then."""
+
+    def __init__(self, processor: EmetSpanProcessor) -> None:
+        self._processor = processor
+        self._lock = threading.Lock()
+        self._tried = False
+
+    def turn_opened(self, info: TurnInfo) -> None:
+        if not self._tried:
+            with self._lock:
+                if not self._tried:
+                    self._tried = True
+                    self._attach()
+        # Also when it could not attach: the turn is then reported as skipped, with no spans
+        self._processor.turn_opened(info)
+
+    def turn_closed(self, info: TurnInfo) -> None:
+        self._processor.turn_closed(info)
+
+    def _attach(self) -> None:
+        try:
+            if isinstance(trace.get_tracer_provider(), trace.ProxyTracerProvider):
+                trace.set_tracer_provider(TracerProvider())
+                logger.info(CREATED_PROVIDER_MESSAGE)
+            # Read back by the helper: another thread may have set the provider first
+            add_span_processor = _add_span_processor()
+            if add_span_processor is not None:
+                _attach(add_span_processor, self._processor)
+        except Exception:  # never raise into the app
+            logger.exception("Emet is off: it could not join the app's tracer provider")
+
+
 def configure(
     *,
     service_name: str | None = None,
@@ -165,8 +230,9 @@ def configure(
     """Adds Emet to the global TracerProvider, creating an SDK provider when the app has none.
 
     Reads the key from EMET_APPLICATION_KEY; without it, logs that Emet is off and does nothing else. Call it after
-    the app's own tracing setup, such as logfire.configure(): OpenTelemetry keeps the first global provider. An app
-    that already exports elsewhere keeps doing so, with the same sampling. Calling it again does nothing.
+    the app's own tracing setup, such as logfire.configure(). Called before it, Emet joins the provider the app has
+    set by the first turn(), and creates one only when there is still none. An app that already exports elsewhere
+    keeps doing so, with the same sampling. Calling it again does nothing.
 
     service_name names the app in Emet. on_delivery receives each turn's delivery result on Emet's own thread.
     endpoint is for testing against Emet on this machine; without it, EMET_ENDPOINT is used, then production.
@@ -205,20 +271,10 @@ def configure(
                 _said_off = True
                 logger.warning(OFF_MESSAGE)
             return
-        if isinstance(trace.get_tracer_provider(), trace.ProxyTracerProvider):
-            trace.set_tracer_provider(TracerProvider())
-        # Read it back: another thread may have set the provider first
-        provider = trace.get_tracer_provider()
-        # Not an isinstance check: Logfire's provider wraps the SDK's without subclassing it
-        add_span_processor = getattr(provider, "add_span_processor", None)
-        if not callable(add_span_processor):
-            if not _said_bad_provider:
-                _said_bad_provider = True
-                logger.error(
-                    "Emet is off: the app's tracer provider, %s, cannot take a span processor. "
-                    "Set an opentelemetry.sdk.trace.TracerProvider before calling emet_sdk.configure().",
-                    type(provider).__name__,
-                )
+        # No provider yet: the app may still set its own, so Emet joins at the first turn
+        deferred = isinstance(trace.get_tracer_provider(), trace.ProxyTracerProvider)
+        add_span_processor = None if deferred else _add_span_processor()
+        if not deferred and add_span_processor is None:
             return
         reports = Reports(origin, key)
         pipeline = _Pipeline(
@@ -233,12 +289,12 @@ def configure(
                 reports.record(turn.info.id, new_result("skipped", dropped))
 
         processor = EmetSpanProcessor(submit)
-        try:
-            add_span_processor(processor)
-        except Exception:
-            logger.exception("Emet is off: the app's tracer provider refused its span processor")
+        if add_span_processor is None:
+            _turn._listeners.append(_AtFirstTurn(processor))  # pyright: ignore[reportPrivateUsage]
+        elif _attach(add_span_processor, processor):
+            _turn._listeners.append(processor)  # pyright: ignore[reportPrivateUsage]
+        else:
             return
-        _turn._listeners.append(processor)  # pyright: ignore[reportPrivateUsage]
         _processor, _worker, _reports, _dry_run = processor, worker, reports, dry_run
         if dry_run:
             logger.warning(DRY_RUN_MESSAGE)

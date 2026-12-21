@@ -11,6 +11,8 @@ from typing import Any
 import pytest
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.util._once import Once
 
 import emet_sdk
@@ -70,13 +72,71 @@ def chat_turn(content: str = "hi") -> None:
         pass
 
 
-def test_creates_an_sdk_provider_when_the_app_has_none() -> None:
+def attached(provider: Any) -> bool:
+    return _configure._processor in provider._active_span_processor._span_processors
+
+
+def test_creates_an_sdk_provider_at_the_first_turn_when_the_app_has_none(
+    posts: list[dict[str, Any]], caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="emet_sdk")
     emet_sdk.configure()
-    processor = _configure._processor
+    # Not yet: the app may still set its own
+    assert isinstance(trace.get_tracer_provider(), trace.ProxyTracerProvider)
+    chat_turn()
+    chat_turn()
     provider = trace.get_tracer_provider()
     assert isinstance(provider, TracerProvider)
-    assert processor in provider._active_span_processor._span_processors
-    assert _turn._listeners == [processor]
+    assert provider._active_span_processor._span_processors.count(_configure._processor) == 1
+    assert emet_sdk.flush(5)
+    assert len(posts) == 2
+    assert caplog.text.count("Emet created the app's TracerProvider") == 1
+
+
+def test_configured_before_the_apps_provider_it_joins_that_provider(
+    posts: list[dict[str, Any]], caplog: pytest.LogCaptureFixture
+) -> None:
+    emet_sdk.configure()
+    theirs, exporter = TracerProvider(), InMemorySpanExporter()
+    theirs.add_span_processor(SimpleSpanProcessor(exporter))
+    trace.set_tracer_provider(theirs)
+    chat_turn()
+    assert trace.get_tracer_provider() is theirs
+    assert attached(theirs)
+    # The app's own exporter still receives its spans, and Emet the turn
+    assert [span.name for span in exporter.get_finished_spans()] == ["chat"]
+    assert emet_sdk.flush(5)
+    assert len(posts[0]["batch"]["spans"]) == 2
+    assert "Overriding of current TracerProvider" not in caplog.text
+    assert "Emet created" not in caplog.text
+
+
+def test_a_provider_set_late_that_cannot_take_a_processor_skips_the_turn(
+    posts: list[dict[str, Any]], caplog: pytest.LogCaptureFixture
+) -> None:
+    emet_sdk.configure()
+    trace.set_tracer_provider(trace.NoOpTracerProvider())
+    with emet_sdk.turn("team", "thread-1") as sent:
+        pass
+    chat_turn()
+    assert emet_sdk.flush(5)
+    assert posts == []
+    assert caplog.text.count("Emet is off: the app's tracer provider") == 1
+    result = emet_sdk.report(sent, timeout=0)
+    assert (result.status, result.reason) == ("not_sent", "no_spans")
+
+
+def test_a_failure_to_join_the_provider_never_raises_into_the_app(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def broken() -> trace.TracerProvider:
+        raise RuntimeError("boom")
+
+    emet_sdk.configure()
+    monkeypatch.setattr(trace, "get_tracer_provider", broken)
+    with emet_sdk.turn("team", "thread-1"):
+        pass
+    assert "Emet is off: it could not join" in caplog.text
 
 
 def test_adds_to_the_apps_provider_without_replacing_it(posts: list[dict[str, Any]]) -> None:
@@ -101,9 +161,9 @@ def test_uses_the_provider_another_thread_set_first(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(trace, "set_tracer_provider", set_after_them)
     emet_sdk.configure()
-    processor = _configure._processor
+    chat_turn()
     assert trace.get_tracer_provider() is theirs
-    assert processor in theirs._active_span_processor._span_processors
+    assert attached(theirs)
 
 
 def test_calling_it_again_does_nothing() -> None:
@@ -435,6 +495,7 @@ def test_report_on_a_turn_dropped_while_the_app_exits_does_not_wait(
     def refuse(self: threading.Thread) -> None:
         raise RuntimeError("can't create new thread at interpreter shutdown")
 
+    trace.set_tracer_provider(TracerProvider())
     emet_sdk.configure()
     monkeypatch.setattr(threading.Thread, "start", refuse)
     with emet_sdk.turn("team", "thread-1") as sent:
