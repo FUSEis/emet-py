@@ -10,7 +10,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
-- `configure()` called before the app sets its `TracerProvider` no longer takes the provider's place. It used to create one at once, so OpenTelemetry ignored the app's own and the app's other exporters received nothing. Emet now joins the provider the app has set by the first `turn()`, and creates one only when there is still none then.
+- `configure()` called before the app sets its `TracerProvider` no longer takes the provider's place. It used to create one at once, so OpenTelemetry ignored the app's own and the app's other exporters received nothing. Emet now joins the provider the app has set by the first `turn()`, and creates one only when there is still none then. A process forked during that first turn still runs its own turns.
 
 ## [0.2.0] - 2026-12-18
 

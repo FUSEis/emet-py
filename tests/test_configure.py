@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import threading
 from collections.abc import Iterator
 from typing import Any
@@ -170,6 +171,22 @@ def test_a_turn_opened_while_the_first_one_is_joining_waits_for_the_provider(
     assert second_started.is_set()
     assert emet_sdk.flush(5)
     assert sorted(len(post["batch"]["spans"]) for post in posts) == [2, 2]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
+def test_a_child_forked_while_the_first_turn_is_joining_still_runs_its_turns() -> None:
+    emet_sdk.configure(dry_run=True)
+    [listener] = _turn._listeners
+    assert isinstance(listener, _configure._AtFirstTurn)
+    with listener._lock:
+        pid = os.fork()
+        if pid == 0:
+            child = threading.Thread(target=chat_turn, daemon=True)
+            child.start()
+            child.join(3)
+            os._exit(1 if child.is_alive() else 0)
+    assert os.waitpid(pid, 0)[1] == 0
 
 
 def test_a_span_opened_before_the_first_turn_is_not_recorded_and_the_turn_is_still_sent(

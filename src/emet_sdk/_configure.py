@@ -190,8 +190,14 @@ class _AtFirstTurn:
 
     def __init__(self, processor: EmetSpanProcessor) -> None:
         self._processor = processor
-        self._lock = threading.Lock()
         self._done = False
+        self._reset()
+        if hasattr(os, "register_at_fork"):  # not on Windows
+            os.register_at_fork(after_in_child=self._reset)
+
+    def _reset(self) -> None:
+        # A forked child may inherit the lock held by a parent thread
+        self._lock = threading.Lock()
 
     def turn_opened(self, info: TurnInfo) -> None:
         if not self._done:
