@@ -461,3 +461,10 @@ def test_a_media_parts_type_key_is_never_renamed(key: str) -> None:
     [sent] = chat([{"role": "user", "parts": [part]}], redaction)["input_messages"][0]["parts"]
     assert sorted(sent) == sorted(part) and sent["type"] == "image"
     assert sent["content"].startswith("[image/png not sent: 5 bytes")
+
+
+def test_the_sdks_own_resource_fields_are_sent_as_written() -> None:
+    redaction = Redaction(terms={"e": ["emet", "sdk"]}, patterns={"version": r"\d+\.\d+\.\d+"}, key=KEY)
+    resource = spend_turn(redaction)["resource"]
+    assert resource["telemetry.sdk.name"] == spend_turn(None)["resource"]["telemetry.sdk.name"] == "emet-sdk"
+    assert resource["telemetry.sdk.version"] == spend_turn(None)["resource"]["telemetry.sdk.version"]
