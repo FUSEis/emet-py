@@ -267,15 +267,15 @@ def configure(
         tracer_provider = None
     # An explicit bad endpoint raises here, before anything is installed
     origin, source = resolve_endpoint(endpoint, None) if endpoint is not None else (DEFAULT_ENDPOINT, "")
-    try:
-        redaction = from_environment(redaction)
-    except ValueError as error:
-        logger.error("Emet is off: %s", error)
-        return
     with _lock:
         if _processor is not None:
             return
         _tracer_provider = tracer_provider
+        try:
+            redaction = from_environment(redaction)
+        except ValueError as error:
+            logger.error("Emet is off: %s", error)
+            return
         if endpoint is None:
             try:
                 origin, source = resolve_endpoint(None, os.environ.get(ENDPOINT_VARIABLE))

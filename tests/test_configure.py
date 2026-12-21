@@ -855,6 +855,18 @@ def test_a_bad_hiding_variable_turns_emet_off_without_raising(
     assert "Emet is off: EMET_HIDE_USER must be true or false" in caplog.text
 
 
+def test_a_bad_hiding_variable_still_sends_tool_calls_to_the_provider_passed_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EMET_HIDE_USER", "enabled")
+    theirs, exporter = TracerProvider(), InMemorySpanExporter()
+    theirs.add_span_processor(SimpleSpanProcessor(exporter))
+    emet_sdk.configure(tracer_provider=theirs)
+    assert _configure._processor is None  # pyright: ignore[reportPrivateUsage]
+    private_turn(theirs)
+    assert [span.name for span in exporter.get_finished_spans()] == ["execute_tool get_spend", "chat"]
+
+
 def test_a_conversation_without_evidence_is_logged_with_both_fixes(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
