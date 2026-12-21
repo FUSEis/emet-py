@@ -39,6 +39,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 
 - `hide=["system_prompt"]` withholds the system prompt text and sends only its hash.
+- A model call whose content the Anthropic SDK truncated (`anthropic.content.truncated`), or that has an empty system prompt, sends no system prompt part, so the hash is never one of a cut or empty prompt.
 
 ## [0.2.0] - 2026-12-18
 

@@ -285,7 +285,7 @@ def test_the_prompt_text_is_masked_and_its_hash_is_of_the_original() -> None:
     expected = hashlib.sha256(SYSTEM[0]["content"].encode()).hexdigest()
     for entry in (s for s in envelope["spans"] if s["kind"] == "model"):
         [prompt, hashed] = entry["payload"]["system_instructions"]
-        assert prompt["content"] == SYSTEM[0]["content"].replace("Content", redaction.placeholder("Content"))
+        assert prompt["content"] == SYSTEM[0]["content"].replace("Content", str(redaction.placeholder("Content")))
         assert hashed == {"type": "prompt_hash", "name": "sha256", "content": expected}
 
 

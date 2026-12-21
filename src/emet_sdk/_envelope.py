@@ -570,8 +570,8 @@ def _payload(
                 messages = [m for m in messages if m.get("role") != "system"]
             payload[key] = messages
         system_texts += _part_texts(_decode(attrs.get("gen_ai.system_instructions")))
-        if system_texts:
-            text = clean_text("\n\n".join(system_texts))
+        text = "" if attrs.get("anthropic.content.truncated") is True else clean_text("\n\n".join(system_texts))
+        if text:
             digest = {
                 "type": "prompt_hash",
                 "name": "sha256",

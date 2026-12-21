@@ -425,6 +425,32 @@ def test_hiding_the_system_prompt_sends_only_its_hash() -> None:
     assert envelope["spans"][0]["attributes"]["emet.masking"]["counts"] == {"hidden:system_prompt": 1}
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"gen_ai.system_instructions": "[]"},
+        {"gen_ai.system_instructions": json.dumps([{"type": "text", "content": ""}])},
+        {"gen_ai.system_instructions": "Be brief.", "anthropic.content.truncated": True},
+        {
+            "gen_ai.system_instructions": json.dumps([{"type": "text", "content": "Be"}]),
+            "anthropic.content.truncated": True,
+        },
+    ],
+)
+def test_no_system_prompt_part_without_a_whole_prompt(extra: dict[str, Any]) -> None:
+    envelope = build_envelope(turn_of(span(1, None, "chat", op("chat", **extra))))
+    assert envelope is not None
+    assert "system_instructions" not in envelope["spans"][1].get("payload", {})
+
+
+def test_a_complete_prompt_is_sent_when_the_content_is_not_truncated() -> None:
+    attrs = op("chat", **{"gen_ai.system_instructions": "Be brief.", "anthropic.content.truncated": False})
+    envelope = build_envelope(turn_of(span(1, None, "chat", attrs)))
+    assert envelope is not None
+    assert len(envelope["spans"][1]["payload"]["system_instructions"]) == 2
+
+
 def test_a_turn_the_processor_gave_up_keeps_its_reason() -> None:
     captured = turn_of(span(1, None, "chat", op("chat")))
     with pytest.raises(TurnSkipped, match="span_never_ended"):
