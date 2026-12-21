@@ -13,7 +13,7 @@ your app ── turn() ──┐
 ```
 
 1. **`turn()`** (`_turn.py`) puts the turn's values, the tenant, the conversation and the user, in a plain OpenTelemetry context key. A context key stays in the process; baggage would be forwarded to every downstream service.
-2. **The processor** (`_processor.py`) is one more `SpanProcessor` on the app's provider. On each span's start it reads the context. Spans started outside a `turn()` are ignored, and the processor never writes anything onto a span, so other exporters see exactly what they saw before.
+2. **The processor** (`_processor.py`) is one more `SpanProcessor` on the app's provider. On each span's start it reads the context. Spans started outside a `turn()` are ignored, and the processor never writes anything onto a span, so other exporters see exactly what they saw before. `tests/test_single_pipeline.py` holds it to that: a FastAPI app calling Claude on Vertex AI, with an OTLP exporter of its own, exports the same spans with Emet as without. When `configure()` runs before the app has set its provider, the processor joins at the first `turn()`, since OpenTelemetry keeps the first global provider and would ignore the app's.
 3. **A turn is finished** once its `turn()` block has closed and every span started inside it has ended; a background span that outlives the block keeps the turn open. Live turns are capped in number (1000), size (2000 spans) and age (10 minutes), and a turn given up on is reported, not silently dropped.
 4. **The worker** (`_worker.py`) builds and sends turns on one daemon thread, in order, so the app's request thread only hands the turn over. It restarts after a fork, which matters under servers that fork workers after import.
 

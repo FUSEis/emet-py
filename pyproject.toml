@@ -51,9 +51,14 @@ emet-cli = { workspace = true }
 
 [dependency-groups]
 dev = [
-    # Records the Anthropic fixtures; the tests read them without it
+    # Records the Anthropic fixtures and runs the single-pipeline app; the fixture tests read them without it
     "anthropic==2.22.0",
     "emet-cli",
+    # The single-pipeline app; its tests skip on 3.10, which this FastAPI does not support. The OpenTelemetry ones
+    # are ranges so the lowest job can pair them with its SDK
+    "fastapi==0.168.3; python_version >= '3.11'",
+    "opentelemetry-exporter-otlp-proto-http>=1.27",
+    "opentelemetry-instrumentation-fastapi>=0.48b0",
     # Pydantic AI needs Python 3.11; its tests skip on 3.10
     "pydantic-ai-slim==2.63.0; python_version >= '3.11'",
     "pyright==1.1.414",
