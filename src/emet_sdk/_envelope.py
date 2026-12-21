@@ -67,6 +67,22 @@ MEDIA_PART_TYPES = ("blob", "binary", "file", "image")
 # A model call that ended normally, in each provider's words: Anthropic and Bedrock say end_turn, Gemini STOP
 NORMAL_FINISHES = frozenset({"stop", "end_turn", "stop_sequence"})
 MAX_TOKENS = 2_147_483_647
+# Newest name first; a span carrying several names for one count is read once
+CACHE_READ_ATTRIBUTES = (
+    "gen_ai.usage.cache_read.input_tokens",
+    "gen_ai.usage.cache_read_input_tokens",
+    "gen_ai.usage.details.cache_read_tokens",
+)
+CACHE_WRITE_ATTRIBUTES = (
+    "gen_ai.usage.cache_write.input_tokens",
+    "gen_ai.usage.cache_creation.input_tokens",
+    "gen_ai.usage.cache_creation_input_tokens",
+    "gen_ai.usage.details.cache_write_tokens",
+)
+CACHE_WRITE_1H_ATTRIBUTES = ("anthropic.usage.cache_creation.ephemeral_1h_input_tokens",)
+# Keep equal to the providers Emet adds cached tokens back to before pricing
+NET_INPUT_PROVIDERS = frozenset({"aws", "cursor"})
+NET_INPUT_PROVIDER_WORDS = ("anthropic", "bedrock", "amazon")
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -240,6 +256,43 @@ def _tokens(value: Any) -> int | None:
     return min(value, MAX_TOKENS)
 
 
+def _first_tokens(attrs: Mapping[str, Any], names: tuple[str, ...]) -> int | None:
+    for name in names:
+        count = _tokens(attrs.get(name))
+        if count is not None:
+            return count
+    return None
+
+
+def _input_excludes_cache(provider: str) -> bool:
+    """Whether Emet prices this provider's input tokens as not counting cached ones."""
+    name = provider.strip().lower()
+    return name in NET_INPUT_PROVIDERS or any(word in name for word in NET_INPUT_PROVIDER_WORDS)
+
+
+def _usage(attrs: Mapping[str, Any], provider: str) -> dict[str, int]:
+    """Token counts as Emet prices them: input without cached tokens for Anthropic and Bedrock, with them elsewhere."""
+    counted = _tokens(attrs.get("gen_ai.usage.input_tokens"))
+    read = _first_tokens(attrs, CACHE_READ_ATTRIBUTES)
+    write = _first_tokens(attrs, CACHE_WRITE_ATTRIBUTES)
+    cached = (read or 0) + (write or 0)
+    if counted is not None and cached:
+        # An input count below its cached part was reported without it
+        fresh, total = (counted, counted + cached) if counted < cached else (counted - cached, counted)
+        counted = min(fresh if _input_excludes_cache(provider) else total, MAX_TOKENS)
+    one_hour = _first_tokens(attrs, CACHE_WRITE_1H_ATTRIBUTES)
+    if one_hour is not None and one_hour > (write or 0):
+        one_hour = None
+    usage = {
+        "input_tokens": counted,
+        "output_tokens": _tokens(attrs.get("gen_ai.usage.output_tokens")),
+        "cache_read_tokens": read,
+        "cache_write_tokens": write,
+        "cache_write_1h_tokens": one_hour,
+    }
+    return {key: count for key, count in usage.items() if count is not None}
+
+
 def _masked_id(raw: str, redaction: Redaction | None, scrub: Scrubber, limit: int) -> str:
     """An id after masking. When a rule changed it, a keyed digest of the raw id keeps distinct ids distinct.
 
@@ -307,15 +360,7 @@ def _span(
     }
     entry.update({key: scrub.text(value) for key, value in columns.items() if value})
     if kind == "model":
-        for key, attribute in (
-            ("input_tokens", "gen_ai.usage.input_tokens"),
-            ("output_tokens", "gen_ai.usage.output_tokens"),
-            ("cache_read_tokens", "gen_ai.usage.cache_read.input_tokens"),
-            ("cache_write_tokens", "gen_ai.usage.cache_creation.input_tokens"),
-        ):
-            count = _tokens(attrs.get(attribute))
-            if count is not None:
-                entry[key] = count
+        entry.update(_usage(attrs, entry.get("provider", "")))
         reason = _finish_reason(attrs)
         if reason is not None:
             entry["finish_reason"] = scrub.text(reason)[:32]

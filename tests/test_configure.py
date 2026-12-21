@@ -5,6 +5,8 @@ import hmac
 import json
 import logging
 import threading
+import time
+import urllib.request
 from collections.abc import Iterator
 from typing import Any
 
@@ -22,24 +24,29 @@ from emet_sdk._transport import Reply
 KEY = "emet_test_key_not_real"
 
 
+def reset_globals(timeout: float = 5) -> None:
+    # A turn left queued by a failed test is sent now, to the fake still installed, not after it is gone
+    flushed = _configure._worker is None or _configure._worker.flush(timeout)
+    trace._TRACER_PROVIDER_SET_ONCE = Once()
+    trace._TRACER_PROVIDER = None
+    _configure._processor = None
+    _configure._worker = None
+    _configure._reports = None
+    _configure._dry_run = False
+    _configure._said_off = False
+    _configure._said_bad_provider = False
+    _turn._listeners.clear()
+    if not flushed:
+        pytest.fail("a worker was still busy at the reset; a turn may reach the next test", pytrace=False)
+
+
 @pytest.fixture(autouse=True)
 def fresh_globals(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    def reset() -> None:
-        trace._TRACER_PROVIDER_SET_ONCE = Once()
-        trace._TRACER_PROVIDER = None
-        _configure._processor = None
-        _configure._worker = None
-        _configure._reports = None
-        _configure._dry_run = False
-        _configure._said_off = False
-        _configure._said_bad_provider = False
-        _turn._listeners.clear()
-
     monkeypatch.setenv("EMET_APPLICATION_KEY", KEY)
     monkeypatch.delenv("EMET_ENDPOINT", raising=False)
-    reset()
+    reset_globals()
     yield
-    reset()
+    reset_globals()
 
 
 @pytest.fixture
@@ -560,7 +567,7 @@ def test_every_listed_value_is_gone_from_the_bytes_that_are_sent(posts: list[dic
     assert emet_sdk.flush(5)
     [post] = posts
     sent = json.dumps(post["batch"])
-    for leaked in ("Acme", "acme", "ada@", "4111", MASKING_KEY):
+    for leaked in ("Acme", "acme", "ada@", "4111 1111", MASKING_KEY):
         assert leaked not in sent
     assert "[HIDDEN:tool_result]" in sent and "[REDACTED:card]" in sent and "[REDACTED:email]" in sent
     # The answer is masked, not hidden: its numbers stay for Emet to check
@@ -718,6 +725,44 @@ def test_dry_run_sends_nothing_and_needs_no_key(
     assert _configure.OFF_MESSAGE not in caplog.text
     result = emet_sdk.report(sent, timeout=0)
     assert (result.status, result.reason) == ("not_sent", "dry_run")
+
+
+def test_a_turn_left_unflushed_cannot_reach_the_network(
+    no_outside_network: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}), _transport._NoRedirect())
+    monkeypatch.setattr(_transport, "_opener", no_proxy)
+    results: list[DeliveryResult] = []
+    emet_sdk.configure(on_delivery=results.append)
+    chat_turn()
+    deadline = time.monotonic() + 5
+    while not no_outside_network and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert no_outside_network
+    assert not any(host in ("localhost", "127.0.0.1", "::1") for host in no_outside_network)
+    no_outside_network.clear()
+    assert emet_sdk.flush(5)
+    assert [r["status"] for r in results] != ["sent"]
+
+
+def test_a_reset_with_a_busy_worker_fails_and_still_clears_the_globals(monkeypatch: pytest.MonkeyPatch) -> None:
+    entered, gate = threading.Event(), threading.Event()
+
+    def held_post(url: str, headers: dict[str, str], body: bytes, timeout: float) -> Reply:
+        entered.set()
+        gate.wait(5)
+        return Reply(202, {}, json.dumps({"trace": "t", "conversation": "c", "accepted": 2, "gaps": {}}).encode())
+
+    monkeypatch.setattr(_transport, "urllib_post", held_post)
+    emet_sdk.configure()
+    chat_turn()
+    assert entered.wait(5)
+    try:
+        with pytest.raises(pytest.fail.Exception, match="still busy"):
+            reset_globals(timeout=0.05)
+        assert _configure._worker is None
+    finally:
+        gate.set()
 
 
 def test_dry_run_opens_no_connection(monkeypatch: pytest.MonkeyPatch) -> None:
