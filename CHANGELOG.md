@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- `configure(tracer_provider=...)` adds Emet to the `TracerProvider` you pass, for an app that keeps its provider out of the global slot and hands it to each library, such as `open_telemetry={"tracer_provider": provider}` on the Anthropic client. `tool_call()` records on that provider too, and the global one is left alone. Without the argument nothing changes.
+
 ### Changed
 
 - An app with no `TracerProvider` of its own now gets one from Emet when the first `turn()` opens, not inside `configure()`. Until then the global provider is OpenTelemetry's proxy: it has no `add_span_processor`, and a span started before the first `turn()` is not recorded. That first turn is still sent whole. If your code relied on the provider `configure()` used to create, such as `trace.get_tracer_provider().add_span_processor(...)` after it, set your own `TracerProvider` before `configure()`.
