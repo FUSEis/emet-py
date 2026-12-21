@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -111,6 +112,17 @@ BLOCK_KEYS = (
 )
 # Block keys whose value is the app's own JSON
 BLOCK_DATA = ("input",)
+# What a block of a tool result may carry. Any other type or key makes the row the app's own data
+RESULT_BLOCK_KEYS = {
+    "text": {"type", "text", "cache_control", "citations"},
+    "search_result": {"type", "source", "title", "content", "cache_control", "citations"},
+    "image": {"type", "source", "cache_control"},
+    "document": {"type", "source", "title", "context", "cache_control", "citations"},
+    "tool_reference": {"type", "tool_name", "cache_control"},
+    "browser_state": {"type", "tabs", "state_changes", "cache_control"},
+    "unknown": {"type"},
+}
+FILE_BLOCK_TYPES = ("image", "document")
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -540,7 +552,7 @@ def _payload(
             ("input_messages", "gen_ai.input.messages"),
             ("output_messages", "gen_ai.output.messages"),
         ):
-            messages = _messages(_decode(attrs.get(attribute)))
+            messages = _messages(_decode(attrs.get(attribute)), scrub)
             if messages is None:
                 continue
             if hiding is not None:
@@ -718,7 +730,7 @@ def _part_texts(parts: Any) -> list[str]:
     ]
 
 
-def _messages(raw: Any) -> list[dict[str, Any]] | None:
+def _messages(raw: Any, scrub: Scrubber | None = None) -> list[dict[str, Any]] | None:
     """Returns the messages in the shape Emet validates, or None when the attribute holds no list."""
     if not isinstance(raw, list):
         return None
@@ -733,17 +745,26 @@ def _messages(raw: Any) -> list[dict[str, Any]] | None:
             out["finish_reason"] = message["finish_reason"]
         parts = message.get("parts")
         if isinstance(parts, list):
-            out["parts"] = [_part(p) for p in parts if isinstance(p, dict)]
+            out["parts"] = [_part(p, scrub) for p in parts if isinstance(p, dict)]
         messages.append(out)
     return messages
 
 
-def _part(raw: dict[str, Any]) -> dict[str, Any]:
+def _part(raw: dict[str, Any], scrub: Scrubber | None = None) -> dict[str, Any]:
     part = dict(raw)
     kind = part.get("type")
     # Pydantic AI names the outcome result; the convention, and Emet, read response
-    if kind == "tool_call_response" and "response" not in part and "result" in part:
+    returned = kind == "tool_call_response" and "response" not in part and "result" in part
+    if returned:
         part["response"] = part.pop("result")
+    if kind == "tool_call_response" and "response" in part:
+        # Under result the value is what the tool returned, never a provider's blocks
+        text = None if returned else _blocks_text(part["response"])
+        if text is None:
+            part["response"] = _files_described(part["response"])
+        else:
+            # A second pass, so a list that is not unwrapped counts no field
+            part["response"] = _blocks_text(part["response"], scrub) if scrub is not None else text
     for key in ("arguments", "response"):
         if key in part:
             part[key] = _object_or_string(part[key])
@@ -756,6 +777,66 @@ def _part(raw: dict[str, Any]) -> dict[str, Any]:
     if "id" in part and part["id"] is not None:
         part["id"] = str(part["id"])
     return part
+
+
+def _blocks_text(value: Any, scrub: Scrubber | None = None) -> str | None:
+    """A tool result recorded as a list of content blocks, as plain text. None when it is any other value.
+
+    With a scrubber, the fields rule replaces the value under a block key it names."""
+    if isinstance(value, str) or not isinstance(value, Sequence) or not value:
+        return None
+    texts = [_block_text(block, scrub) for block in value]
+    return None if None in texts else "\n\n".join(t for t in texts if t is not None)
+
+
+def _block_text(block: Any, scrub: Scrubber | None = None) -> str | None:
+    """One content block as text, with a descriptor in place of a file. None when it is not a content block."""
+    if not isinstance(block, Mapping):
+        return None
+    kind = block.get("type")
+    if not isinstance(kind, str) or kind not in RESULT_BLOCK_KEYS or not block.keys() <= RESULT_BLOCK_KEYS[kind]:
+        return None
+    if kind == "text":
+        return _field_or(scrub, "text", block["text"]) if isinstance(block.get("text"), str) else None
+    if kind == "search_result":
+        # Read once per level; with a scrubber the caller has already read these blocks without one
+        body = _field_or(scrub, "content", None) or _blocks_text(block.get("content"), scrub)
+        if body is None:
+            return None
+        head = [_field_or(scrub, key, block[key]) for key in ("title", "source") if isinstance(block.get(key), str)]
+        return "\n".join([*(h for h in head if h), body])
+    return _file_descriptor(block) or f"[{kind} not sent]"
+
+
+def _file_descriptor(block: Mapping[str, Any]) -> str | None:
+    """The descriptor of the file an image or document block carries inline. None when it carries none."""
+    source = block.get("source")
+    if block.get("type") not in FILE_BLOCK_TYPES or not isinstance(source, Mapping):
+        return None
+    data = source.get("data")
+    if isinstance(data, bytes | bytearray):
+        data = base64.b64encode(data).decode("ascii")
+    return media_descriptor(str(source.get("media_type") or block["type"]), data) if isinstance(data, str) else None
+
+
+def _files_described(value: Any, depth: int = 0) -> Any:
+    """A tool result kept as the app's data, with a descriptor in place of each file a provider block carries inline."""
+    if isinstance(value, Mapping):
+        if depth >= SCRUB_DEPTH_MAX:
+            return NESTED_TOO_DEEP
+        row = {key: _files_described(item, depth + 1) for key, item in value.items()}
+        descriptor = _file_descriptor(row)
+        return row if descriptor is None else {**row, "source": {**row["source"], "data": descriptor}}
+    if isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray):
+        # Past the depth the Scrubber cuts at, nothing is read, so no file is sent from there
+        return NESTED_TOO_DEEP if depth >= SCRUB_DEPTH_MAX else [_files_described(item, depth + 1) for item in value]
+    return value
+
+
+def _field_or(scrub: Scrubber | None, key: str, value: Any) -> Any:
+    """The fields rule's marker for a key it names, or the value."""
+    marker = scrub.field(key) if scrub is not None else None
+    return value if marker is None else marker
 
 
 def _finish_reason(attrs: Mapping[str, Any]) -> str | None:

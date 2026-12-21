@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
 
 import pytest
 
 from emet_sdk import Redaction
-from emet_sdk._envelope import build_envelope, masking_counts
+from emet_sdk._envelope import _file_descriptor, _files_described, build_envelope, masking_counts
+from emet_sdk._redact import media_descriptor
 from tests.test_envelope import op, span, turn_of
 
 KEY = "k" * 32
@@ -45,10 +47,13 @@ def call(call_id: str, channel: str) -> dict[str, Any]:
     return {"type": "tool_call", "id": call_id, "name": "get_spend", "arguments": {"channel_name": channel}}
 
 
-def result(call_id: str, spend: float) -> dict[str, Any]:
+def result_part(call_id: str, text: str) -> dict[str, Any]:
     # The Anthropic SDK records a tool result as a list of content blocks
-    block = {"type": "text", "text": json.dumps({"client": "Content Text", "spend": spend})}
-    return {"type": "tool_call_response", "id": call_id, "response": [block]}
+    return {"type": "tool_call_response", "id": call_id, "response": [{"type": "text", "text": text}]}
+
+
+def result(call_id: str, spend: float) -> dict[str, Any]:
+    return result_part(call_id, json.dumps({"client": "Content Text", "spend": spend}))
 
 
 def model(span_id: int, response_id: str, stop: str, inputs: list[Any], outputs: list[Any], at: int) -> Any:
@@ -330,28 +335,37 @@ def chat(inputs: list[Any], redaction: Redaction | None) -> dict[str, Any]:
     return build_envelope(turn_of(*spans), (), redaction)["spans"][1]["payload"]
 
 
-def response(blocks: Any, redaction: Redaction) -> Any:
-    part = {"type": "tool_call_response", "id": "c1", "response": blocks}
-    sent = chat([{"role": "user", "parts": [part]}], redaction)["input_messages"][0]["parts"][0]["response"]
-    return json.loads(sent)
+def tool_response(blocks: Any, redaction: Redaction | None = None, key: str = "response") -> Any:
+    inputs = [{"role": "user", "parts": [{"type": "tool_call_response", "id": "c1", key: blocks}]}]
+    spans = (span(1, None, "invoke_agent", op("invoke_agent")), model(2, "msg_1", "end_turn", inputs, [], at=1))
+    envelope = build_envelope(turn_of(*spans), (), redaction)
+    assert_backend_accepts(envelope)
+    return envelope["spans"][1]["payload"]["input_messages"][0]["parts"][0]["response"]
+
+
+def kept_blocks(blocks: Any, redaction: Redaction) -> Any:
+    return json.loads(tool_response(blocks, redaction))
 
 
 def test_text_blocks_in_a_tool_result_keep_their_type_and_text_key() -> None:
     redaction = Redaction(terms={"text co": ["Text"], "type co": ["Type"]}, key=KEY)
     text, kind = redaction.placeholder("Text"), redaction.placeholder("Type")
-    assert response([{"type": "text", "text": "Text rows"}], redaction) == [{"type": "text", "text": f"{text} rows"}]
+    # Blocks recorded as a JSON string are not unwrapped
+    recorded = json.dumps([{"type": "text", "text": "Text rows"}])
+    assert kept_blocks(recorded, redaction) == [{"type": "text", "text": f"{text} rows"}]
     # A block's other keys are the app's data
     blocks = [{"type": "text", "text": "x", "citations": None, "Text": "Text"}]
-    assert response(blocks, redaction) == [{"type": "text", "text": "x", "citations": None, text: text}]
+    assert kept_blocks(blocks, redaction) == [{"type": "text", "text": "x", "citations": None, text: text}]
     # Rows of the app's own with a type of their own are its data, keys and all
-    assert response([{"type": "Text", "text": "x"}], redaction) == [{kind: text, text: "x"}]
+    assert kept_blocks([{"type": "Text", "text": "x"}], redaction) == [{kind: text, text: "x"}]
 
 
 def test_a_field_named_text_masks_a_text_block_of_a_tool_result() -> None:
     masked = [{"type": "text", "text": "[MASKED:text]"}]
-    assert response([{"type": "text", "text": "acme spend"}], Redaction(fields=["text"])) == masked
-    blocks = [{"type": "text", "text": "acme spend", "citations": None}]
-    assert response(blocks, Redaction(fields=["text"])) == [{**masked[0], "citations": None}]
+    recorded = json.dumps([{"type": "text", "text": "acme spend"}])
+    assert kept_blocks(recorded, Redaction(fields=["text"])) == masked
+    blocks = [{"type": "text", "text": "acme spend", "citations": None, "rows": 2}]
+    assert kept_blocks(blocks, Redaction(fields=["text"])) == [{**masked[0], "citations": None, "rows": 2}]
 
 
 CONTENT = [
@@ -416,6 +430,236 @@ def test_an_object_inside_a_block_keeps_only_the_providers_keys() -> None:
     [sent] = chat([{"role": "user", "content": content}], redaction)["input_messages"]
     assert sent["content"][0]["content"] == {acme: 1, "url": acme}
     assert sent["content"][1]["cache_control"] == {"type": acme, "ttl": "5m"}
+
+
+def test_a_tool_result_of_text_blocks_is_sent_as_its_text() -> None:
+    assert tool_response([{"type": "text", "text": 'He said "15 degrees"'}]) == 'He said "15 degrees"'
+    assert tool_response([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]) == "a\n\nb"
+    # What the provider adds to a block is not the tool's result
+    cached = {"type": "text", "text": "a", "cache_control": {"type": "ephemeral"}, "citations": [{"cited_text": "x"}]}
+    assert tool_response([cached]) == "a"
+    assert tool_response(({"type": "text", "text": "a"},)) == "a"
+
+
+def test_a_tool_result_holding_json_is_sent_as_the_object() -> None:
+    text = json.dumps({"spend": 48210.55, "rows": ['a "quoted" row']})
+    assert tool_response([{"type": "text", "text": text}]) == {"spend": 48210.55, "rows": ['a "quoted" row']}
+
+
+def test_a_client_term_in_a_tool_result_is_masked_once() -> None:
+    redaction = Redaction(terms={"acme": ["Acme"]}, key=KEY)
+    placeholder = redaction.placeholder("Acme")
+    rows = json.dumps({"client": "Acme", "note": 'Acme said "renew"'})
+    spans = (
+        span(1, None, "invoke_agent", op("invoke_agent")),
+        model(2, "msg_1", "end_turn", [{"role": "user", "parts": [result_part("c1", rows)]}], [], at=1),
+    )
+    envelope = build_envelope(turn_of(*spans), (), redaction)
+    assert_backend_accepts(envelope)
+    response = envelope["spans"][1]["payload"]["input_messages"][0]["parts"][0]["response"]
+    assert response == {"client": placeholder, "note": f'{placeholder} said "renew"'}
+    assert envelope["spans"][0]["attributes"]["emet.masking"]["counts"] == {"term": 2}
+    assert "\\\\" not in json.dumps(envelope)
+    assert tool_response([{"type": "text", "text": "Acme rows"}], redaction) == f"{placeholder} rows"
+
+
+def test_a_field_rule_reaches_an_unwrapped_tool_result_as_the_response() -> None:
+    blocks = [{"type": "text", "text": "acme spend"}]
+    assert tool_response(blocks, Redaction(fields=["response"])) == "[MASKED:response]"
+    rows = [{"type": "text", "text": json.dumps({"client": "acme", "rows": 2})}]
+    assert tool_response(rows, Redaction(fields=["client"])) == {"client": "[MASKED:client]", "rows": 2}
+
+
+def test_a_field_named_text_still_masks_an_unwrapped_tool_result() -> None:
+    redaction = Redaction(fields=["text"], terms={"text co": ["Text"]}, key=KEY)
+    assert tool_response([{"type": "text", "text": "acme spend"}], redaction) == "[MASKED:text]"
+    assert tool_response([{"type": "text", "text": json.dumps({"rows": 2})}], redaction) == "[MASKED:text]"
+    blocks = [{"type": "text", "text": "a"}, {"type": "image"}, {"type": "text", "text": "b"}]
+    assert tool_response(blocks, redaction) == "[MASKED:text]\n\n[image not sent]\n\n[MASKED:text]"
+    spans = (
+        span(1, None, "invoke_agent", op("invoke_agent")),
+        model(2, "msg_1", "end_turn", [{"role": "user", "parts": [result_part("c1", "acme spend")]}], [], at=1),
+    )
+    envelope = build_envelope(turn_of(*spans), (), Redaction(fields=["text"]))
+    assert envelope["spans"][0]["attributes"]["emet.masking"]["counts"] == {"field": 1}
+    # A list that stays the app's own is counted once, as before
+    kept = [{"type": "text", "text": "a"}, {"type": "error"}]
+    assert json.loads(tool_response(kept, Redaction(fields=["text"]))) == [
+        {"type": "text", "text": "[MASKED:text]"},
+        kept[1],
+    ]
+
+
+def test_a_field_naming_a_search_result_key_masks_it_in_an_unwrapped_tool_result() -> None:
+    block = {
+        "type": "search_result",
+        "source": "kb://article-12",
+        "title": "Refund policy",
+        "content": [{"type": "text", "text": "Refunds take 5 days."}],
+    }
+    assert (
+        tool_response([block], Redaction(fields=["title"])) == "[MASKED:title]\nkb://article-12\nRefunds take 5 days."
+    )
+    assert (
+        tool_response([block], Redaction(fields=["source"])) == "Refund policy\n[MASKED:source]\nRefunds take 5 days."
+    )
+    assert tool_response([block], Redaction(fields=["text"])) == "Refund policy\nkb://article-12\n[MASKED:text]"
+    assert tool_response([block], Redaction(fields=["content"])) == "Refund policy\nkb://article-12\n[MASKED:content]"
+
+
+def test_a_file_in_a_tool_result_is_described_not_sent() -> None:
+    data = "aGVsbG8="
+    blocks = [
+        {"type": "text", "text": "15 degrees"},
+        {"type": "image"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}},
+        {"type": "document", "source": {"type": "url", "url": "https://files.example/q3.pdf"}, "title": "Q3"},
+    ]
+    response = tool_response(blocks)
+    assert response.split("\n\n") == [
+        "15 degrees",
+        "[image not sent]",
+        media_descriptor("image/png", data),
+        "[document not sent]",
+    ]
+    assert data not in response and "files.example" not in response
+
+
+def test_search_results_in_a_tool_result_are_sent_as_text() -> None:
+    block = {
+        "type": "search_result",
+        "source": "kb://article-12",
+        "title": "Refund policy",
+        "content": [{"type": "text", "text": "Refunds take 5 days."}],
+        "citations": {"enabled": True},
+    }
+    assert tool_response([block]) == "Refund policy\nkb://article-12\nRefunds take 5 days."
+
+
+def test_nested_search_results_are_read_once_per_level(monkeypatch: pytest.MonkeyPatch) -> None:
+    from emet_sdk import _envelope
+
+    levels = 40
+    block: dict[str, Any] = {"type": "text", "text": "Refunds take 5 days."}
+    for n in range(levels):
+        block = {"type": "search_result", "source": f"kb://{n}", "title": "t", "content": [block]}
+    reads = 0
+    read = _envelope._block_text
+
+    def counted(*args: Any) -> Any:
+        nonlocal reads
+        reads += 1
+        return read(*args)
+
+    monkeypatch.setattr(_envelope, "_block_text", counted)
+    assert tool_response([block]).endswith("kb://0\nRefunds take 5 days.")
+    assert reads == 2 * (levels + 1)
+    reads = 0
+    masked = tool_response([block], Redaction(fields=["source"]))
+    assert masked.count("[MASKED:source]") == levels and "kb://" not in masked
+    assert reads == 2 * (levels + 1)
+
+
+def test_a_list_the_tool_returned_stays_the_apps_data() -> None:
+    redaction = Redaction(terms={"text co": ["Text"]}, key=KEY)
+    text = redaction.placeholder("Text")
+    assert tool_response([6800, 7100]) == "[6800, 7100]"
+    assert tool_response([]) == "[]"
+    # A row with a key no provider block has stays a row of the list
+    rows = tool_response([{"type": "text", "text": "x", "note": "Text"}], redaction)
+    assert json.loads(rows) == [{"type": "text", "text": "x", "note": text}]
+    assert json.loads(tool_response([{"type": "invoice", "amount": 5}])) == [{"type": "invoice", "amount": 5}]
+    for rows in ([{"type": "error"}], [{"type": "invoice"}, {"type": "refund", "cache_control": None}]):
+        assert json.loads(tool_response(rows)) == rows
+    assert json.loads(tool_response([{"type": "text", "text": "a"}, {"type": "error"}])) == [
+        {"type": "text", "text": "a"},
+        {"type": "error"},
+    ]
+
+
+PNG = "aGVsbG8="
+PDF = "JVBERi0xLjQ="
+IMAGE = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}
+DOCUMENT = {
+    "type": "document",
+    "source": {"type": "base64", "media_type": "application/pdf", "data": PDF},
+    "title": "Q3",
+}
+PLAIN = {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "Q3 board notes"}}
+
+
+def described(block: dict[str, Any]) -> dict[str, Any]:
+    source = block["source"]
+    return {**block, "source": {**source, "data": media_descriptor(source["media_type"], source["data"])}}
+
+
+@pytest.mark.parametrize("redaction", [None, Redaction(terms={"acme": ["Acme"]}, key=KEY)])
+def test_a_file_in_a_list_kept_as_the_apps_data_is_described_not_sent(redaction: Redaction | None) -> None:
+    by_url = {"type": "image", "source": {"type": "url", "url": "https://files.example/a.png"}}
+    nested = {"type": "document", "source": {"type": "content", "content": (IMAGE, {"type": "text", "text": "a"})}}
+    rows = [IMAGE, DOCUMENT, PLAIN, by_url, nested, {"type": "invoice", "amount": 5}, 7]
+    sent = tool_response(rows, redaction)
+    assert PNG not in sent and PDF not in sent and "board notes" not in sent
+    assert json.loads(sent) == [
+        described(IMAGE),
+        described(DOCUMENT),
+        described(PLAIN),
+        by_url,
+        {
+            "type": "document",
+            "source": {"type": "content", "content": [described(IMAGE), {"type": "text", "text": "a"}]},
+        },
+        {"type": "invoice", "amount": 5},
+        7,
+    ]
+    # A file block with a key of the app's own, in a tuple, inside an object
+    noted = {**IMAGE, "note": "chart"}
+    assert json.loads(tool_response(((noted,), {"type": "error"}), redaction)) == [
+        [described(noted)],
+        {"type": "error"},
+    ]
+    assert tool_response({"chart": IMAGE, "rows": 2}, redaction) == {"chart": described(IMAGE), "rows": 2}
+    assert json.loads(tool_response([noted], redaction, key="result")) == [described(noted)]
+
+
+def test_a_file_held_as_bytes_is_described_not_sent() -> None:
+    # Only structured span values carry bytes, so this checks the walker itself
+    raw = b"\x89PNG\r\n\x1a\n"
+    source: dict[str, Any] = {"type": "base64", "media_type": "image/png", "data": raw}
+    image: dict[str, Any] = {"type": "image", "source": source}
+    expected = f"[image/png not sent: {len(raw)} bytes, sha256 {hashlib.sha256(raw).hexdigest()}]"
+    assert _files_described([image, {"type": "error"}]) == [
+        {"type": "image", "source": {**source, "data": expected}},
+        {"type": "error"},
+    ]
+    assert _file_descriptor({**image, "source": {**source, "data": bytearray(raw)}}) == expected
+
+
+def test_a_list_a_tool_returned_through_pydantic_ai_stays_a_list() -> None:
+    # Pydantic AI records what the tool returned, under result. No provider wrapped it in blocks
+    for rows in (
+        [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}],
+        [{"type": "image"}, {"type": "document", "title": "Q3", "context": "board"}],
+        [{"type": "tool_reference", "tool_name": "get_spend"}],
+    ):
+        assert json.loads(tool_response(rows, key="result")) == rows
+    redaction = Redaction(fields=["text"])
+    assert json.loads(tool_response([{"type": "text", "text": "a"}], redaction, key="result")) == [
+        {"type": "text", "text": "[MASKED:text]"}
+    ]
+    assert tool_response([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]) == "a\n\nb"
+
+
+def test_a_block_the_provider_records_by_type_alone_is_named_not_sent() -> None:
+    # The Anthropic SDK records every block but text and search results as its type alone
+    blocks = [{"type": "text", "text": "a"}, {"type": "tool_reference"}, {"type": "browser_state"}, {"type": "unknown"}]
+    assert tool_response(blocks).split("\n\n") == [
+        "a",
+        "[tool_reference not sent]",
+        "[browser_state not sent]",
+        "[unknown not sent]",
+    ]
+    assert tool_response([{"type": "tool_reference", "tool_name": "get_weather"}]) == "[tool_reference not sent]"
 
 
 def test_nested_tuples_are_masked_like_lists() -> None:
