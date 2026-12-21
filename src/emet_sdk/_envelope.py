@@ -59,6 +59,11 @@ MEDIA_PART_TYPES = ("blob", "binary", "file", "image")
 # A model call that ended normally, in each provider's words: Anthropic and Bedrock say end_turn, Gemini STOP
 NORMAL_FINISHES = frozenset({"stop", "end_turn", "stop_sequence"})
 MAX_TOKENS = 2_147_483_647
+# Keys the envelope or a GenAI library writes around the app's values. No masking rule is shown them
+MESSAGE_KEYS = ("name", "content", "tool_calls", "function_call", "tool_call_id")
+PART_KEYS = ("content", "name", "arguments", "response", "mime_type", "modality", "file_id", "uri")
+DEFINITION_KEYS = ("name", "description", "parameters")
+ROW_KEYS = ("content", "id", "score")
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -285,19 +290,23 @@ def _span(
         "parent_span_id": "",
         "name": scrub.text(span.name)[:255],
         "kind": kind,
-        "operation": scrub.text(operation)[:32],
+        "operation": scrub.fixed(operation)[:32],
         "status": "error" if span.status.status_code is StatusCode.ERROR else "ok",
         "started_at": _time(span.start_time or 0),
         "ended_at": _time(_end(span)),
     }
     columns = {
         "model_name": _text(attrs.get("gen_ai.response.model") or attrs.get("gen_ai.request.model"), 255),
-        "provider": _text(attrs.get("gen_ai.provider.name") or attrs.get("gen_ai.system"), 100),
         "tool_name": _text(attrs.get("gen_ai.tool.name"), 255),
+    }
+    entry.update({key: scrub.text(value) for key, value in columns.items() if value})
+    # Emet pairs evidence on the call id and counts model calls by response id, so no rule may merge two of them
+    fixed = {
+        "provider": _text(attrs.get("gen_ai.provider.name") or attrs.get("gen_ai.system"), 100),
         "tool_call_id": _text(attrs.get("gen_ai.tool.call.id"), 255),
         "response_id": _text(attrs.get("gen_ai.response.id"), 255),
     }
-    entry.update({key: scrub.text(value) for key, value in columns.items() if value})
+    entry.update({key: scrub.fixed(value) for key, value in fixed.items() if value})
     if kind == "model":
         for key, attribute in (
             ("input_tokens", "gen_ai.usage.input_tokens"),
@@ -310,7 +319,7 @@ def _span(
                 entry[key] = count
         reason = _finish_reason(attrs)
         if reason is not None:
-            entry["finish_reason"] = scrub.text(reason)[:32]
+            entry["finish_reason"] = scrub.fixed(reason)[:32]
     entry.update(_error(span, scrub, hide_error))
     attributes = _attributes(attrs, scrub)
     if attributes:
@@ -368,7 +377,7 @@ def _attributes(attrs: Mapping[str, Any], scrub: Scrubber) -> dict[str, Any]:
         elif isinstance(value, Sequence):
             kept[key] = list(value)
     # Redact before clipping, so a clipped secret still matches its pattern
-    kept = scrub(kept)
+    kept = scrub(kept, keep_keys=True)
     kept = {
         key: value[:ATTRIBUTE_TEXT_MAX]
         if isinstance(value, str)
@@ -469,7 +478,78 @@ def _payload(
                 items = [placeholder] if kind == "retrieval" else [{"content": placeholder}]
                 count(scrub.counts, "retrieval_documents")
             payload["documents" if kind == "retrieval" else "records"] = items
-    return scrub(payload)
+    return _masked_payload(payload, scrub)
+
+
+def _masked_payload(payload: dict[str, Any], scrub: Scrubber) -> dict[str, Any]:
+    """Masks the app's values in a payload. The keys Emet reads and their fixed values are never shown to a rule."""
+    out: dict[str, Any] = {}
+    for key, value in payload.items():
+        if key in ("input_messages", "output_messages"):
+            out[key] = [_masked_message(message, scrub) for message in value]
+        elif key == "system_instructions":
+            out[key] = _masked_parts(value, scrub)
+        elif key == "tool_definitions":
+            out[key] = [_masked(definition, scrub, DEFINITION_KEYS, fixed=("type",)) for definition in value]
+        elif key in ("documents", "records"):
+            out[key] = [_masked(row, scrub, ROW_KEYS) if isinstance(row, dict) else scrub(row) for row in value]
+        else:
+            out.update(scrub({key: value}, keep_keys=True))
+    return out
+
+
+def _masked(
+    item: dict[str, Any],
+    scrub: Scrubber,
+    keys: Sequence[str],
+    fixed: Sequence[str] = (),
+    shaped: Mapping[str, Callable[[Any, Scrubber], Any]] | None = None,
+) -> dict[str, Any]:
+    """Masks one object of the envelope. A key named in keys, fixed or shaped is the envelope's own and stays as
+    written, and a fixed value stays too. Any other key is the app's data, masked with its value.
+
+    The fields rule still replaces the value under a key in keys."""
+    out: dict[str, Any] = {}
+    for key, value in item.items():
+        if key in fixed and isinstance(value, str):
+            out[key] = scrub.fixed(value)
+        elif key in keys and (marker := scrub.field(key)) is not None:
+            out[key] = marker
+        elif shaped and key in shaped:
+            out[key] = shaped[key](value, scrub)
+        elif key in keys or key in fixed:
+            out[key] = scrub(value)
+        else:
+            out.update(scrub({key: value}))
+    return out
+
+
+def _masked_message(message: dict[str, Any], scrub: Scrubber) -> dict[str, Any]:
+    return _masked(message, scrub, MESSAGE_KEYS, fixed=("role", "finish_reason"), shaped={"parts": _masked_parts})
+
+
+def _masked_parts(parts: Any, scrub: Scrubber) -> Any:
+    return [_masked_part(part, scrub) for part in parts] if isinstance(parts, list) else scrub(parts)
+
+
+def _masked_part(part: Any, scrub: Scrubber) -> Any:
+    if not isinstance(part, dict):
+        return scrub(part)
+    if part.get("type") == "prompt_hash":
+        return part
+    return _masked(part, scrub, PART_KEYS, fixed=("type", "id"), shaped={"response": _masked_response})
+
+
+def _masked_response(value: Any, scrub: Scrubber) -> Any:
+    """A tool result as Anthropic's list of text blocks keeps the blocks' own type and text keys."""
+    blocks = _decode(value) if isinstance(value, str) and scrub.redaction is not None else None
+    if not isinstance(blocks, list) or not all(
+        isinstance(b, dict) and b.keys() == {"type", "text"} and b["type"] == "text" and isinstance(b["text"], str)
+        for b in blocks
+    ):
+        return scrub(value)
+    masked = [{"type": "text", "text": scrub(block["text"])} for block in blocks]
+    return value if masked == blocks else json.dumps(masked, ensure_ascii=False)
 
 
 def _part_texts(parts: Any) -> list[str]:

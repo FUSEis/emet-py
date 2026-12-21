@@ -338,7 +338,8 @@ def test_masking_a_finish_reason_leaves_the_final_output() -> None:
     attributes = op("chat", **{"gen_ai.output.messages": ANSWER, "gen_ai.response.finish_reasons": ("stop",)})
     redaction = Redaction(terms={"Stop & Shop": ["Stop"]}, key="k" * 32)
     model = build_envelope(turn_of(span(1, None, "chat", attributes)), redaction=redaction)["spans"][1]
-    assert model["finish_reason"] != "stop"
+    # A finish reason is the provider's word, not the app's data, so no rule is shown it
+    assert model["finish_reason"] == "stop"
     assert model["is_final_output"] is True
 
 

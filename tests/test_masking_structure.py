@@ -1,0 +1,352 @@
+"""Masking rules run on the app's values only, never on the envelope's own field names and fixed values."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+
+from emet_sdk import Redaction
+from emet_sdk._envelope import build_envelope, masking_counts
+from tests.test_envelope import op, span, turn_of
+
+KEY = "k" * 32
+CALL_IDS = ("toolu_alpha_one", "toolu_alpha_two")
+RESPONSE_IDS = ("msg_first_call", "msg_second_call")
+ANSWER = "Content Text spent 48,210 USD on paid_search."
+SYSTEM = [{"type": "text", "content": "You answer spend questions for Content Text."}]
+TOOLS = [
+    {
+        "type": "function",
+        "name": "get_spend",
+        "description": "Spend for Content Text",
+        "parameters": {"properties": {"channel_name": {"description": "A channel"}}},
+    }
+]
+# Every key and fixed value the envelope writes around the app's data
+STRUCTURAL = {
+    *("input_messages", "output_messages", "system_instructions", "tool_definitions"),
+    *("arguments", "result", "query", "documents", "records"),
+    *("role", "parts", "finish_reason", "type", "content", "id", "name", "response", "score"),
+    *("user", "assistant", "text", "tool_call", "tool_call_response", "prompt_hash", "sha256"),
+    *("chat", "execute_tool", "retrieval", "search_memory", "invoke_agent", "end_turn", "tool_use", "gcp.vertex_ai"),
+    *("gen_ai.request.model", "gen_ai.request.max_tokens", "gen_ai.agent.name"),
+    *CALL_IDS,
+    *RESPONSE_IDS,
+}
+
+
+def user(text: str) -> dict[str, Any]:
+    return {"role": "user", "parts": [{"type": "text", "content": text}]}
+
+
+def call(call_id: str, channel: str) -> dict[str, Any]:
+    return {"type": "tool_call", "id": call_id, "name": "get_spend", "arguments": {"channel_name": channel}}
+
+
+def result(call_id: str, spend: float) -> dict[str, Any]:
+    # The Anthropic SDK records a tool result as a list of content blocks
+    block = {"type": "text", "text": json.dumps({"client": "Content Text", "spend": spend})}
+    return {"type": "tool_call_response", "id": call_id, "response": [block]}
+
+
+def model(span_id: int, response_id: str, stop: str, inputs: list[Any], outputs: list[Any], at: int) -> Any:
+    attributes = op(
+        "chat",
+        **{
+            "gen_ai.provider.name": "gcp.vertex_ai",
+            "gen_ai.request.model": "claude-sonnet-4-5@20250929",
+            "gen_ai.request.max_tokens": 1024,
+            "gen_ai.response.id": response_id,
+            "anthropic.message.stop_reason": stop,
+            "gen_ai.system_instructions": json.dumps(SYSTEM),
+            "gen_ai.tool.definitions": json.dumps(TOOLS),
+            "gen_ai.input.messages": json.dumps(inputs),
+            "gen_ai.output.messages": json.dumps([{"role": "assistant", "parts": outputs}]),
+        },
+    )
+    return span(span_id, 1, "anthropic.messages.create", attributes, start=at, end=at + 1)
+
+
+def tool(span_id: int, call_id: str, channel: str, spend: float, at: int) -> Any:
+    attributes = op(
+        "execute_tool",
+        **{
+            "gen_ai.tool.name": "get_spend",
+            "gen_ai.tool.call.id": call_id,
+            "gen_ai.tool.call.arguments": json.dumps({"channel_name": channel}),
+            "gen_ai.tool.call.result": json.dumps({"client": "Content Text", "spend": spend}),
+        },
+    )
+    return span(span_id, 1, "execute_tool get_spend", attributes, start=at, end=at + 1)
+
+
+def spend_turn(redaction: Redaction | None) -> dict[str, Any]:
+    """A Claude on Vertex turn: two tool calls, a retrieval, a memory read and a final answer."""
+    question = user("What did Content Text spend on paid_search?")
+    calls = [call(CALL_IDS[0], "paid_search"), call(CALL_IDS[1], "paid_social")]
+    results = {"role": "user", "parts": [result(CALL_IDS[0], 48210.0), result(CALL_IDS[1], 9100.0)]}
+    documents = [{"id": "doc_one", "content": "Content Text renewed its paid_search plan.", "score": 0.9}]
+    records = [{"id": "mem_one", "content": "Content Text prefers weekly totals.", "score": 0.5}]
+    spans = (
+        span(1, None, "agent run", op("invoke_agent", **{"gen_ai.agent.name": "Content Text desk"}), end=20),
+        model(2, RESPONSE_IDS[0], "tool_use", [question], calls, at=1),
+        tool(3, CALL_IDS[0], "paid_search", 48210.0, at=3),
+        tool(4, CALL_IDS[1], "paid_social", 9100.0, at=5),
+        span(
+            5,
+            1,
+            "docs",
+            op("retrieval", **{"gen_ai.retrieval.query.text": "paid_search", "gen_ai.retrieval.documents": documents}),
+            start=7,
+            end=8,
+        ),
+        span(
+            6,
+            1,
+            "memory",
+            op("search_memory", **{"gen_ai.memory.query.text": "Content", "gen_ai.memory.records": records}),
+            start=9,
+            end=10,
+        ),
+        model(
+            7,
+            RESPONSE_IDS[1],
+            "end_turn",
+            [question, {"role": "assistant", "parts": calls}, results],
+            [{"type": "text", "content": ANSWER}],
+            at=11,
+        ),
+    )
+    return build_envelope(turn_of(*spans), (), redaction)
+
+
+def part_frame(part: Any) -> Any:
+    if not isinstance(part, dict):
+        return None
+    return {"keys": sorted(part), "type": part.get("type"), "id": part.get("id")}
+
+
+def message_frame(message: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "keys": sorted(message),
+        "role": message.get("role"),
+        "finish_reason": message.get("finish_reason"),
+        "parts": [part_frame(p) for p in message.get("parts", [])],
+    }
+
+
+def frame(envelope: dict[str, Any]) -> bytes:
+    """The envelope with the app's values taken out: what Emet parses, as the bytes it is sent as."""
+    spans: list[dict[str, Any]] = []
+    for entry in envelope["spans"]:
+        payload = entry.get("payload", {})
+        fixed = ("span_id", "parent_span_id", "kind", "operation", "status", "provider", "finish_reason")
+        ids = ("tool_call_id", "response_id", "is_final_output")
+        spans.append(
+            {
+                # Masking adds its own manifest to the turn
+                "keys": sorted(key for key in entry if key != "attributes"),
+                "fixed": {key: entry.get(key) for key in (*fixed, *ids)},
+                "attributes": sorted(k for k in entry.get("attributes", {}) if not k.startswith("emet.")),
+                "payload": sorted(payload),
+                "messages": {
+                    key: [message_frame(m) for m in payload.get(key, [])]
+                    for key in ("input_messages", "output_messages")
+                },
+                "system": payload.get("system_instructions"),
+                "tools": [sorted(d) for d in payload.get("tool_definitions", [])],
+                "rows": [sorted(r) for key in ("documents", "records") for r in payload.get(key, [])],
+            }
+        )
+    return json.dumps(spans, sort_keys=True).encode()
+
+
+def final_answer(envelope: dict[str, Any]) -> str:
+    [final] = [s for s in envelope["spans"] if s.get("is_final_output")]
+    [message] = final["payload"]["output_messages"]
+    return "".join(p["content"] for p in message["parts"] if p["type"] == "text")
+
+
+def assert_backend_accepts(envelope: dict[str, Any]) -> None:
+    """The types Emet's payload serializers demand of each declared key (apps/api/serializers/payloads.py)."""
+
+    def text(value: Any) -> bool:
+        return value is None or isinstance(value, str)
+
+    def blob(value: Any) -> bool:
+        return value is None or isinstance(value, dict | str)
+
+    def part(value: dict[str, Any]) -> None:
+        assert all(text(value.get(key)) for key in ("type", "content", "name")), value
+        assert blob(value.get("arguments")) and blob(value.get("response")), value
+
+    for entry in envelope["spans"]:
+        payload = entry.get("payload", {})
+        assert all(isinstance(entry.get(k, ""), str) for k in ("operation", "provider", "finish_reason"))
+        if entry["kind"] == "tool":
+            assert blob(payload.get("arguments")) and blob(payload.get("result"))
+        if entry["kind"] == "model":
+            for instruction in payload.get("system_instructions", []):
+                part(instruction)
+            for key in ("input_messages", "output_messages"):
+                for message in payload.get(key, []):
+                    assert text(message.get("role")), message
+                    for item in message.get("parts", []):
+                        part(item)
+            assert all(isinstance(d, dict) for d in payload.get("tool_definitions", []))
+        if entry["kind"] in ("retrieval", "memory"):
+            assert text(payload.get("query"))
+            assert isinstance(payload.get("documents", []), list)
+            for record in payload.get("records", []):
+                assert text(record.get("content")), record
+
+
+def app_text(envelope: dict[str, Any]) -> str:
+    return json.dumps([s.get("payload") for s in envelope["spans"]])
+
+
+def test_terms_named_like_envelope_fields_leave_the_structure_and_the_answer() -> None:
+    redaction = Redaction(terms={"content co": ["Content"], "text co": ["Text"]}, key=KEY)
+    envelope = spend_turn(redaction)
+    assert frame(envelope) == frame(spend_turn(None))
+    assert_backend_accepts(envelope)
+    content, text = redaction.placeholder("Content"), redaction.placeholder("Text")
+    assert final_answer(envelope) == f"{content} {text} spent 48,210 USD on paid_search."
+    # Still masked wherever the app wrote them
+    assert "Content Text" not in app_text(envelope)
+    tools = [s["payload"] for s in envelope["spans"] if s["kind"] == "tool"]
+    assert [t["result"]["client"] for t in tools] == [f"{content} {text}"] * 2
+
+
+def test_a_loose_pattern_leaves_the_structure_and_the_answer() -> None:
+    redaction = Redaction(patterns={"loose": r"[a-z]+_[a-z]+"})
+    envelope = spend_turn(redaction)
+    assert frame(envelope) == frame(spend_turn(None))
+    assert_backend_accepts(envelope)
+    assert final_answer(envelope) == "Content Text spent 48,210 USD on [REDACTED:loose]."
+    assert "paid_search" not in app_text(envelope) and "paid_social" not in app_text(envelope)
+    models = [s for s in envelope["spans"] if s["kind"] == "model"]
+    assert [m["finish_reason"] for m in models] == ["tool_use", "end_turn"]
+    assert {m["provider"] for m in models} == {"gcp.vertex_ai"}
+    assert [s["operation"] for s in envelope["spans"]][1:4] == ["chat", "execute_tool", "execute_tool"]
+    [hashed] = models[0]["payload"]["system_instructions"]
+    assert (hashed["type"], hashed["name"]) == ("prompt_hash", "sha256")
+
+
+@pytest.mark.parametrize(
+    "rules",
+    [
+        {"patterns": {"loose": r"[a-z]+_[a-z]+"}},
+        {"patterns": {"digits": r"\d+", "words": r"[a-z]+"}},
+        {"terms": {"m": ["msg"], "t": ["toolu"], "one": ["one"], "first": ["first"]}},
+    ],
+)
+def test_the_ids_emet_pairs_on_are_sent_as_recorded(rules: dict[str, Any]) -> None:
+    envelope = spend_turn(Redaction(key=KEY, **rules))
+    tools = [s for s in envelope["spans"] if s["kind"] == "tool"]
+    models = [s for s in envelope["spans"] if s["kind"] == "model"]
+    # Evidence is cited by the call id, and model calls sharing a response id count once
+    assert [t["tool_call_id"] for t in tools] == list(CALL_IDS)
+    assert [m["response_id"] for m in models] == list(RESPONSE_IDS)
+    calls = [p["id"] for p in models[0]["payload"]["output_messages"][0]["parts"]]
+    answers = [p["id"] for p in models[1]["payload"]["input_messages"][-1]["parts"]]
+    assert calls == answers == list(CALL_IDS)
+
+
+def test_no_rule_is_handed_a_structural_key_or_a_fixed_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[str] = []
+    rules = Redaction.text
+
+    def spy(self: Redaction, text: str, counts: dict[str, int]) -> str:
+        seen.append(text)
+        return rules(self, text, counts)
+
+    monkeypatch.setattr(Redaction, "text", spy)
+    # Rules that match every structural key and value, were they ever shown one
+    redaction = Redaction(patterns={"any": r"[A-Za-z0-9_.]+"}, terms={name: [] for name in sorted(STRUCTURAL)}, key=KEY)
+    envelope = spend_turn(redaction)
+    assert seen and STRUCTURAL.isdisjoint(seen)
+    assert frame(envelope) == frame(spend_turn(None))
+    assert final_answer(envelope)
+    assert_backend_accepts(envelope)
+
+
+def test_counts_cover_the_apps_values_only() -> None:
+    redaction = Redaction(terms={"content co": ["Content"], "text co": ["Text"]}, key=KEY)
+    envelope = spend_turn(redaction)
+    # Each "Content Text" or "Content" the app wrote, twice per name where both appear
+    occurrences = app_text(spend_turn(None)).count("Content") + app_text(spend_turn(None)).count("Text")
+    agent_name = 2
+    manifest = envelope["spans"][0]["attributes"]["emet.masking"]
+    assert manifest["counts"] == {"term": occurrences + agent_name}
+    assert masking_counts(envelope) == manifest["counts"]
+    assert envelope["spans"][0]["attributes"]["emet.redactions"] == occurrences + agent_name
+    assert (manifest["rules"], manifest["placeholder_prefix"]) == (["term"], "Client_")
+
+
+def fields_turn(fields: list[str]) -> dict[str, Any]:
+    arguments = json.dumps({"type": "row", "channel": "search"})
+    spans = (
+        span(1, None, "invoke_agent", op("invoke_agent")),
+        span(2, 1, "execute_tool lookup", op("execute_tool", **{"gen_ai.tool.call.arguments": arguments})),
+        model(3, "msg_1", "end_turn", [user("hello")], [{"type": "text", "content": "The answer."}], at=2),
+    )
+    return build_envelope(turn_of(*spans), (), Redaction(fields=fields) if fields else None)
+
+
+def test_fields_named_like_fixed_envelope_keys_mask_the_apps_keys_only() -> None:
+    names = ["type", "role", "id", "finish_reason", "parts", "output_messages", "system_instructions", "channel"]
+    envelope = fields_turn(names)
+    assert frame(envelope) == frame(fields_turn([]))
+    assert_backend_accepts(envelope)
+    assert envelope["spans"][1]["payload"]["arguments"] == {"type": "[MASKED:type]", "channel": "[MASKED:channel]"}
+    assert final_answer(envelope) == "The answer."
+    assert envelope["spans"][0]["attributes"]["emet.masking"]["counts"] == {"field": 2}
+
+
+def test_a_field_named_like_a_value_key_masks_the_value_and_keeps_the_key() -> None:
+    envelope = fields_turn(["content", "arguments"])
+    assert frame(envelope) == frame(fields_turn([]))
+    assert_backend_accepts(envelope)
+    assert envelope["spans"][1]["payload"]["arguments"] == "[MASKED:arguments]"
+    assert final_answer(envelope) == "[MASKED:content]"
+
+
+def test_a_key_the_app_wrote_is_still_masked() -> None:
+    arguments = json.dumps({"Acme": {"Acme_spend": 5}, "type": "Acme"})
+    spans = (
+        span(1, None, "invoke_agent", op("invoke_agent")),
+        span(2, 1, "tool", op("execute_tool", **{"gen_ai.tool.call.arguments": arguments})),
+        model(3, "msg_1", "end_turn", [user("hi")], [{"type": "text", "content": "ok", "Acme": "Acme"}], at=2),
+    )
+    envelope = build_envelope(turn_of(*spans), (), Redaction(terms={"acme": ["Acme"]}, key=KEY))
+    assert "acme" not in app_text(envelope).lower()
+
+
+def test_text_blocks_keep_their_shape_only_when_they_are_nothing_else() -> None:
+    redaction = Redaction(terms={"text co": ["Text"], "type co": ["Type"]}, key=KEY)
+    text, kind = redaction.placeholder("Text"), redaction.placeholder("Type")
+
+    def response(blocks: Any) -> Any:
+        inputs = [{"role": "user", "parts": [{"type": "tool_call_response", "id": "c1", "response": blocks}]}]
+        spans = (span(1, None, "invoke_agent", op("invoke_agent")), model(2, "msg_1", "end_turn", inputs, [], at=1))
+        envelope = build_envelope(turn_of(*spans), (), redaction)
+        return json.loads(envelope["spans"][1]["payload"]["input_messages"][0]["parts"][0]["response"])
+
+    assert response([{"type": "text", "text": "Text rows"}]) == [{"type": "text", "text": f"{text} rows"}]
+    # Rows of the app's own that happen to have a type are its data, keys and all
+    assert response([{"type": "text", "text": "x", "note": "Text"}]) == [{kind: text, text: "x", "note": text}]
+
+
+def test_nested_tuples_are_masked_like_lists() -> None:
+    # OpenTelemetry 1.45 and later hand nested values over as tuples
+    documents = ({"content": "Acme renewed", "tags": ("Acme", ("Acme",))},)
+    spans = (
+        span(1, None, "invoke_agent", op("invoke_agent")),
+        span(2, 1, "docs", op("retrieval", **{"gen_ai.retrieval.documents": documents})),
+    )
+    envelope = build_envelope(turn_of(*spans), (), Redaction(terms={"acme": ["Acme"]}, key=KEY))
+    assert "Acme" not in json.dumps(envelope)
+    assert envelope["spans"][0]["attributes"]["emet.masking"]["counts"] == {"term": 3}

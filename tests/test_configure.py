@@ -549,6 +549,20 @@ def test_a_failing_mask_skips_the_turn_and_never_sends_it(
     assert "RuntimeError" in caplog.text and "client data" not in caplog.text
 
 
+def test_a_rule_that_fails_on_the_payload_sends_nothing(
+    posts: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(self: emet_sdk.Redaction, text: str, counts: dict[str, int]) -> str:
+        raise RuntimeError("rule failed")
+
+    monkeypatch.setattr(emet_sdk.Redaction, "text", broken)
+    results: list[DeliveryResult] = []
+    emet_sdk.configure(on_delivery=results.append, redaction=emet_sdk.Redaction(pii=["email"]))
+    chat_turn()
+    assert emet_sdk.flush(5)
+    assert (posts, [(r["status"], r["reason"]) for r in results]) == ([], [("stopped", "sdk_error")])
+
+
 def test_a_mask_that_returns_nothing_skips_the_turn(posts: list[dict[str, Any]]) -> None:
     results: list[DeliveryResult] = []
     emet_sdk.configure(on_delivery=results.append, redaction=emet_sdk.Redaction(mask=lambda envelope: None))  # pyright: ignore[reportArgumentType]
