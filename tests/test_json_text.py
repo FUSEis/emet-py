@@ -430,6 +430,7 @@ def test_a_turn_with_json_nested_too_deeply_still_builds_and_keeps_its_other_spa
         },
     )
     retrieval = op("retrieval", **{"gen_ai.retrieval.query.text": text, "gen_ai.retrieval.documents": text})
+    memory = op("search_memory", **{"gen_ai.memory.query.text": "q", "gen_ai.memory.records": text})
     envelope = build_envelope(
         turn_of(
             AGENT,
@@ -438,20 +439,37 @@ def test_a_turn_with_json_nested_too_deeply_still_builds_and_keeps_its_other_spa
             span(4, 1, "retrieval", retrieval),
             span(5, 1, "chat", op("chat", **{"gen_ai.input.messages": json.dumps(deep_messages(text))})),
             span(6, 1, "chat", op("chat", **{"gen_ai.input.messages": json.dumps(OTHER)})),
+            span(7, 1, "memory", memory),
         ),
         (),
         redaction,
     )
     descriptor = media_descriptor("application/json", text)
     by_id = {s["span_id"][-1]: s for s in envelope["spans"]}
-    assert list(by_id) == ["1", "2", "3", "4", "5", "6"]
+    assert list(by_id) == ["1", "2", "3", "4", "5", "6", "7"]
     # Messages and definitions that cannot be read are left out; the prompt is hashed as the text it is
     assert set(by_id["2"]["payload"]) == {"system_instructions"}
     assert by_id["3"]["payload"] == {"arguments": descriptor, "result": descriptor}
-    assert by_id["4"]["payload"] == {"query": descriptor}
+    # Documents and records are a list, so an array is described in their shape and an object is left out
+    array = text.startswith("[")
+    assert by_id["4"]["payload"] == {"query": descriptor, **({"documents": [descriptor]} if array else {})}
+    assert by_id["7"]["payload"] == {"query": "q", **({"records": [{"content": descriptor}]} if array else {})}
     assert json.dumps(by_id["5"]).count(json.dumps(descriptor)) == 5
     assert by_id["6"]["payload"]["input_messages"] == OTHER
     assert PHRASE not in json.dumps(envelope) and text[:300] not in json.dumps(envelope)
+
+
+def test_documents_nested_too_deeply_are_withheld_when_the_policy_hides_them() -> None:
+    text = nested(JSON_DEPTH_MAX + 1)
+    retrieval = op("retrieval", **{"gen_ai.retrieval.documents": text})
+    memory = op("search_memory", **{"gen_ai.memory.records": text})
+    envelope = build_envelope(
+        turn_of(AGENT, span(2, 1, "retrieval", retrieval), span(3, 1, "memory", memory)),
+        (),
+        Redaction(hide=["retrieval_documents"]),
+    )
+    assert envelope["spans"][1]["payload"] == {"documents": ["[HIDDEN:retrieval_documents]"]}
+    assert envelope["spans"][2]["payload"] == {"records": [{"content": "[HIDDEN:retrieval_documents]"}]}
 
 
 @pytest.mark.parametrize("redaction", POLICIES, ids=["no policy", "policy"])

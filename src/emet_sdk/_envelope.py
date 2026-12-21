@@ -19,7 +19,15 @@ from emet_sdk._hiding import Hiding, count
 from emet_sdk._ids import CONVERSATION_ID_MAX, SPAN_ID_MAX, TRACE_ID_MAX, bounded, identifier
 from emet_sdk._masking import HIDDEN_TOOL_ERROR, HIDE_PLACEHOLDERS, Redaction
 from emet_sdk._processor import CapturedTurn
-from emet_sdk._redact import NESTED_TOO_DEEP, Scrubber, clean_text, load_json, media_descriptor
+from emet_sdk._redact import (
+    JSON_DEPTH_MAX,
+    NESTED_TOO_DEEP,
+    Scrubber,
+    clean_text,
+    load_json,
+    media_descriptor,
+    nests_deeper,
+)
 from emet_sdk._version import VERSION
 
 logger = logging.getLogger("emet_sdk")
@@ -470,6 +478,9 @@ def _payload(
                 count(scrub.counts, "user_messages")
             payload["query"] = query
         items = _decode(attrs.get(f"{prefix}documents" if kind == "retrieval" else f"{prefix}records"))
+        if isinstance(items, str) and items.lstrip().startswith("[") and nests_deeper(items, JSON_DEPTH_MAX):
+            # Not decoded: the Scrubber describes it
+            items = [items] if kind == "retrieval" else [{"content": items}]
         if isinstance(items, list):
             if redaction is not None and redaction.hides("retrieval_documents"):
                 placeholder = HIDE_PLACEHOLDERS["retrieval_documents"]
