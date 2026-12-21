@@ -714,18 +714,9 @@ def _result_blocks(value: Any) -> list[Any] | None:
 def _blocks_result(blocks: Any, scrub: Scrubber) -> Any:
     """A tool's own result out of its content blocks. Blocks that do not unwrap stay a list."""
     if _blocks_text(blocks) is None:
-        return _plain(blocks)
+        return _files_described(blocks)
     # A second pass, so a list that is not unwrapped counts no field
     return _blocks_text(blocks, scrub)
-
-
-def _plain(value: Any) -> Any:
-    """Nested attribute values as the lists and objects JSON has."""
-    if isinstance(value, Mapping):
-        return {key: _plain(item) for key, item in value.items()}
-    if isinstance(value, Sequence) and not isinstance(value, str | bytes):
-        return [_plain(item) for item in value]
-    return value
 
 
 def _blocks_text(value: Any, scrub: Scrubber | None = None) -> str | None:

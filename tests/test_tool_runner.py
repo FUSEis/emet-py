@@ -113,6 +113,16 @@ def test_blocks_that_are_not_the_providers_stay_a_list() -> None:
     assert kept == [{"type": "text", "text": "[MASKED:text]"}, {"type": "error"}]
 
 
+def test_a_file_in_blocks_that_stay_a_list_is_described_not_sent() -> None:
+    data = "aGVsbG8="
+    source = {"type": "base64", "media_type": "image/png", "data": data}
+    kept = json.loads(result(recorded([{"type": "image", "source": source}, {"type": "error"}])))
+    assert kept == [
+        {"type": "image", "source": {**source, "data": media_descriptor("image/png", data)}},
+        {"type": "error"},
+    ]
+
+
 def test_hiding_tool_results_hides_the_runners_result() -> None:
     envelope = runner_envelope(recorded([text(ROWS)]), Redaction(hide=["tool_results"]))
     assert envelope["spans"][1]["payload"] == {"result": HIDE_PLACEHOLDERS["tool_results"]}
