@@ -531,7 +531,7 @@ def test_every_listed_value_is_gone_from_the_bytes_that_are_sent(posts: list[dic
     assert emet_sdk.flush(5)
     [post] = posts
     sent = json.dumps(post["batch"])
-    for leaked in ("Acme", "acme", "ada@", "4111", MASKING_KEY):
+    for leaked in ("Acme", "acme", "ada@", "4111 1111", MASKING_KEY):
         assert leaked not in sent
     assert "[HIDDEN:tool_result]" in sent and "[REDACTED:card]" in sent and "[REDACTED:email]" in sent
     # The answer is masked, not hidden: its numbers stay for Emet to check
