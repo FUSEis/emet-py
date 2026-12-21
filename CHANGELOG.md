@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- A value under a key such as `password` or `api_key` is redacted inside JSON sent as text, without a masking policy too. A tool result holding a list of rows, tool arguments, message text and a JSON string inside another JSON string used to be read for these keys only when `redaction` was set, and only a result that was one JSON object was caught without it. Text with no such key is sent as written, byte for byte.
+- JSON nested very deeply no longer stops the turn. Text such as a hundred thousand opening brackets raised `RecursionError` while the turn was built, so nothing was sent and the delivery result said `sdk_error`. JSON text nested more than 200 levels deep is now never decoded: where it is a message list or tool definitions it is left out, and anywhere it would be sent as content, its size and SHA-256 digest take its place, with or without a masking policy, because no key rule can be applied inside it. The depth is counted across JSON strings held inside JSON strings. A structured value nested that deeply is cut off the same way, and `tool_call()` takes one without raising.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added

@@ -63,7 +63,8 @@ JSON_DEPTH_MAX = 200
 # The cap plus the levels the envelope puts around a value
 SCRUB_DEPTH_MAX = JSON_DEPTH_MAX + 8
 NESTED_TOO_DEEP = "[application/json not sent: nested too deeply]"
-_JSON_NESTING = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"?|[\[\]{}]', re.DOTALL)
+_JSON_STRING = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"?', re.DOTALL)
+_JSON_BRACKETS = re.compile(r"[\[{]+|[\]}]+")
 
 
 class NestedTooDeep(ValueError):
@@ -71,18 +72,18 @@ class NestedTooDeep(ValueError):
 
 
 def nests_deeper(text: str, limit: int) -> bool:
-    """Whether the JSON value that text opens with nests past limit levels, counted without decoding it."""
-    if text.count("[") + text.count("{") <= limit:
+    """Whether the JSON array or object that text opens with nests past limit levels, counted without decoding it."""
+    if text.count("[") + text.count("{") <= limit or not text.lstrip().startswith(("[", "{")):
         return False
     depth = 0
-    for token in _JSON_NESTING.finditer(text):
-        kind = token.group()[0]
-        if kind in "[{":
-            depth += 1
+    for run in _JSON_BRACKETS.finditer(_JSON_STRING.sub("", text)):
+        brackets = run.group()
+        if brackets[0] in "[{":
+            depth += len(brackets)
             if depth > limit:
                 return True
         else:
-            depth -= kind != '"'
+            depth -= len(brackets)
             if depth <= 0:
                 return False
     return False
