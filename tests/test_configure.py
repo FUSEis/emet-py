@@ -226,11 +226,15 @@ def test_a_span_opened_before_the_first_turn_is_not_recorded_and_the_turn_is_sti
     assert [len(post["batch"]["spans"]) for post in posts] == [2, 2]
 
 
-def test_without_a_provider_of_its_own_the_app_cannot_add_a_processor_before_the_first_turn() -> None:
+def test_without_a_provider_of_its_own_the_app_cannot_add_a_processor_before_the_first_turn(
+    posts: list[dict[str, Any]],
+) -> None:
     emet_sdk.configure()
     assert not hasattr(trace.get_tracer_provider(), "add_span_processor")
     chat_turn()
     assert callable(getattr(trace.get_tracer_provider(), "add_span_processor", None))
+    assert emet_sdk.flush(5)
+    assert len(posts) == 1
 
 
 def test_adds_to_the_apps_provider_without_replacing_it(posts: list[dict[str, Any]]) -> None:
@@ -245,7 +249,9 @@ def test_adds_to_the_apps_provider_without_replacing_it(posts: list[dict[str, An
     assert len(posts[0]["batch"]["spans"]) == 2
 
 
-def test_uses_the_provider_another_thread_set_first(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_uses_the_provider_another_thread_set_first(
+    monkeypatch: pytest.MonkeyPatch, posts: list[dict[str, Any]]
+) -> None:
     theirs = TracerProvider()
     real_set = trace.set_tracer_provider
 
@@ -258,6 +264,8 @@ def test_uses_the_provider_another_thread_set_first(monkeypatch: pytest.MonkeyPa
     chat_turn()
     assert trace.get_tracer_provider() is theirs
     assert attached(theirs)
+    assert emet_sdk.flush(5)
+    assert len(posts) == 1
 
 
 def test_calling_it_again_does_nothing() -> None:
