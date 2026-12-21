@@ -5,13 +5,17 @@ Offline: Claude's replies come from a fake transport, and the app's OTLP exporte
 
 from __future__ import annotations
 
+import importlib
 import json
 import logging
+import sys
 import threading
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -350,3 +354,47 @@ def test_a_trace_the_caller_sampled_out_reaches_neither_emet_nor_the_other_expor
         assert run.exporter.get_finished_spans() == ()
     assert emet == []
     assert "Emet skipped a turn: no_spans" in caplog.text
+
+
+EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "fastapi-claude-vertex"
+
+
+@pytest.fixture
+def example(
+    monkeypatch: pytest.MonkeyPatch,
+    collector: Collector,
+    emet: list[dict[str, Any]],
+) -> Iterator[ModuleType]:
+    monkeypatch.syspath_prepend(str(EXAMPLE))
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.endpoint.removesuffix("/v1/traces"))
+    for name in ("main", "fake_vertex", "data"):
+        sys.modules.pop(name, None)
+    module = importlib.import_module("main")
+    try:
+        yield module
+    finally:
+        FastAPIInstrumentor.uninstrument_app(module.app)
+        module.provider.shutdown()
+        for name in ("main", "fake_vertex", "data"):
+            sys.modules.pop(name, None)
+
+
+def test_the_example_answers_and_both_pipelines_get_the_turn(
+    example: ModuleType,
+    collector: Collector,
+    emet: list[dict[str, Any]],
+) -> None:
+    with TestClient(example.app) as client:
+        response = client.post("/chat", json={"message": "What did we spend on paid search?", "thread_id": "thread-1"})
+    assert response.json() == {"answer": "Spend was 48,210.55 USD."}
+    example.provider.force_flush()
+    assert emet_sdk.flush(5)
+    assert "anthropic.messages.create" in collector.names
+    assert "execute_tool get_spend" in collector.names
+    [batch] = emet
+    assert batch["conversation_id"] == "thread-1"
+    model = [span for span in batch["spans"] if span["kind"] == "model"]
+    assert [span["finish_reason"] for span in model] == ["tool_use", "end_turn"]
+    [tool] = [span for span in batch["spans"] if span["kind"] == "tool"]
+    assert tool["status"] == "ok"
+    assert tool["tool_call_id"] == "toolu_01A09q90qw90lq917835lq9"
