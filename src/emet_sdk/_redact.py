@@ -62,6 +62,9 @@ LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 JSON_DEPTH_MAX = 200
 # The cap plus the levels the envelope puts around a value
 SCRUB_DEPTH_MAX = JSON_DEPTH_MAX + 8
+# Re-encoding doubles the escapes of every JSON string held in a JSON string, so only a few layers are read
+STRING_LAYERS_MAX = 8
+_STRING_LAYER = SCRUB_DEPTH_MAX // STRING_LAYERS_MAX
 NESTED_TOO_DEEP = "[application/json not sent: nested too deeply]"
 _JSON_STRING = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"?', re.DOTALL)
 _JSON_BRACKETS = re.compile(r"[\[{]+|[\]}]+")
@@ -198,7 +201,7 @@ class Scrubber:
                 return media_descriptor("application/json", value)
             if decoded is not None:
                 redactions, keyed = self.redactions, self._keyed
-                masked = self(decoded, depth)
+                masked = self(decoded, _inside(decoded, depth))
                 if repeated:
                     # Only the last value of a repeated key was checked, so the earlier ones are never sent
                     self._keyed += 1
@@ -229,7 +232,7 @@ class Scrubber:
             rest, _ = _json_container(written, min(JSON_DEPTH_MAX, SCRUB_DEPTH_MAX - depth))
         except NestedTooDeep:
             rest = None
-        if rest is not None and Scrubber(self.secrets)(rest, depth) == walk(rest, clean_text):
+        if rest is not None and Scrubber(self.secrets)(rest, _inside(rest, depth)) == walk(rest, clean_text):
             return written
         self.redactions = counted
         return json.dumps(masked, ensure_ascii=False)
@@ -244,6 +247,11 @@ class Scrubber:
 _PLACEHOLDERS = re.compile(r"\[REDACTED:[^\]]*\]|" + re.escape(PLACEHOLDER_PREFIX) + r"[0-9a-f]+")
 
 
+def _inside(decoded: Any, depth: int) -> int:
+    """The depth at which the value decoded from JSON text is walked."""
+    return depth + _STRING_LAYER if isinstance(decoded, str) else depth
+
+
 def _credential(value: Any) -> bool:
     return (isinstance(value, str) and value != "") or (isinstance(value, int | float) and not isinstance(value, bool))
 
@@ -251,7 +259,8 @@ def _credential(value: Any) -> bool:
 def _json_container(text: str, limit: int = JSON_DEPTH_MAX) -> tuple[Any, bool]:
     """A JSON object, array or string held in text, or None, and whether any object in it repeats a key.
 
-    A string counts only when it holds an escape. Raises NestedTooDeep for an object or array nested past limit levels.
+    A string counts only when it holds an escape. Raises NestedTooDeep for an object or array nested past limit levels,
+    and for a string when limit leaves no level.
     """
     stripped = text.lstrip()
     if not stripped.startswith(("{", "[", '"')) or (stripped.startswith('"') and "\\" not in text):
@@ -272,4 +281,6 @@ def _json_container(text: str, limit: int = JSON_DEPTH_MAX) -> tuple[Any, bool]:
         return None, False
     if not isinstance(decoded, dict | list | str):
         return None, False
+    if isinstance(decoded, str) and limit <= 0:
+        raise NestedTooDeep
     return decoded, repeated  # pyright: ignore[reportUnknownVariableType]

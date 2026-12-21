@@ -13,6 +13,7 @@ from emet_sdk._envelope import build_envelope
 from emet_sdk._redact import (
     JSON_DEPTH_MAX,
     NESTED_TOO_DEEP,
+    STRING_LAYERS_MAX,
     NestedTooDeep,
     load_json,
     media_descriptor,
@@ -463,6 +464,41 @@ def test_json_strings_inside_json_strings_share_one_depth_allowance(redaction: R
     assert PHRASE not in result
     # The outer layer is read; the layer that would pass the cap is described, not sent
     assert innermost(json.loads(result)).startswith("[application/json not sent: ")
+
+
+def layered(text: str, layers: int) -> str:
+    """Text wrapped in this many JSON strings, with escapes that grow it by a constant per layer."""
+    for _ in range(layers):
+        text = '"' + text.replace("\\", "\\u005c").replace('"', "\\u0022") + '"'
+    return text
+
+
+def unlayered(text: str) -> tuple[str, int]:
+    layers = 0
+    while text.startswith('"'):
+        text, layers = json.loads(text), layers + 1
+    return text, layers
+
+
+@pytest.mark.parametrize("redaction", POLICIES, ids=["no policy", "policy"])
+@pytest.mark.parametrize("rows", [ROWS, [{"user": "ana", "spend": 1.5}]], ids=["credential", "nothing to redact"])
+@pytest.mark.parametrize("layers", [3, 600])
+def test_json_strings_held_in_json_strings_use_up_the_depth_allowance(
+    layers: int, rows: list[dict[str, Any]], redaction: Redaction | None
+) -> None:
+    text = layered(json.dumps(rows), layers)
+    envelope = build_envelope(turn_of(AGENT, tool(**{"gen_ai.tool.call.result": text})), (), redaction)
+    result = envelope["spans"][1]["payload"]["result"]
+    assert PHRASE not in result
+    inner, read = unlayered(result)
+    if layers == 3:
+        assert json.loads(inner) == [{**rows[0], "password": "[REDACTED:secret_field]"} if rows is ROWS else rows[0]]
+        assert (result == text) == (rows is not ROWS)
+    else:
+        # The layers read are few, and the first one past the allowance is described, not sent
+        assert read == STRING_LAYERS_MAX
+        assert inner == media_descriptor("application/json", layered(json.dumps(rows), layers - read))
+        assert len(result) < 2 * len(text)
 
 
 @pytest.mark.parametrize("redaction", POLICIES, ids=["no policy", "policy"])
