@@ -515,3 +515,19 @@ def test_redaction_vectors(text: str, kind: str) -> None:
     redacted, count = redact(text)
     assert f"[REDACTED:{kind}]" in redacted
     assert count == 1
+
+
+def test_structured_message_values_read_like_json_strings() -> None:
+    structured = read("gemini_api_stop_text", "spans")
+    attrs = structured["spans"][0]["attributes"]
+    attrs["gen_ai.system_instructions"] = [{"type": "text", "content": "Be brief."}]
+    as_json = json.loads(json.dumps(structured))
+    for key in ("gen_ai.input.messages", "gen_ai.output.messages", "gen_ai.system_instructions"):
+        as_json["spans"][0]["attributes"][key] = json.dumps(attrs[key])
+    nested = build_envelope(load_turn(structured))
+    flat = build_envelope(load_turn(as_json))
+    assert nested is not None and flat is not None
+    assert nested["spans"] == flat["spans"]
+    model = next(s for s in nested["spans"] if s["kind"] == "model")
+    assert model["is_final_output"] is True
+    assert model["payload"]["system_instructions"][0]["type"] == "prompt_hash"

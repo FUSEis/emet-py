@@ -390,16 +390,23 @@ def fit_attributes(kept: dict[str, Any], keep: tuple[str, ...] = ()) -> dict[str
     return kept
 
 
+def _plain(value: Any) -> Any:
+    """Turns nested tuples and mappings, as a structured attribute arrives, into lists and dicts."""
+    if isinstance(value, Mapping):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray):
+        return [_plain(v) for v in value]
+    return value
+
+
 def _decode(value: Any) -> Any:
-    """Returns a JSON attribute as the value it encodes, or the raw value when it is not JSON."""
+    """Returns an attribute as the value it holds: JSON strings decoded, structured values as lists and dicts."""
     if isinstance(value, str):
         try:
             return json.loads(value)
         except ValueError:
             return value
-    if isinstance(value, Sequence):
-        return list(value)
-    return value
+    return _plain(value)
 
 
 def _object_or_string(value: Any) -> Any:

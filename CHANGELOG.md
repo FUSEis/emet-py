@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- Message content recorded as nested structured values (google-genai and other OpenTelemetry GenAI instrumentations) is read like its JSON string form, so the answer text and the final output are no longer lost.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added
