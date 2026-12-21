@@ -214,6 +214,40 @@ def test_a_skipped_turn_is_reported_not_sent(posts: list[dict[str, Any]], caplog
     assert "Emet skipped a turn: no_spans" in caplog.text
 
 
+@pytest.mark.parametrize("redaction", [None, emet_sdk.Redaction(pii=["email"])], ids=["no policy", "policy"])
+@pytest.mark.parametrize("levels", [200, 201, 100_000])
+def test_a_turn_with_deeply_nested_json_is_still_sent(
+    posts: list[dict[str, Any]], tmp_path: Any, levels: int, redaction: emet_sdk.Redaction | None
+) -> None:
+    results: list[DeliveryResult] = []
+    payload_file = tmp_path / "payload.json"
+    emet_sdk.configure(
+        on_delivery=results.append, redaction=redaction, on_payload=emet_sdk.write_payload_file(payload_file)
+    )
+    result = "[" * (levels - 1) + json.dumps({"password": "correcthorsebatterystaple"}) + "]" * (levels - 1)
+    messages = json.dumps([{"role": "user", "parts": [{"type": "text", "content": "What did we spend?"}]}])
+    tracer = trace.get_tracer("test")
+    with (
+        emet_sdk.turn("team", "thread-1"),
+        tracer.start_as_current_span("invoke_agent", attributes={"gen_ai.operation.name": "invoke_agent"}),
+    ):
+        with emet_sdk.tool_call("lookup", {"q": "spend"}) as call:
+            call.result(result)
+        with tracer.start_as_current_span(
+            "chat", attributes={"gen_ai.operation.name": "chat", "gen_ai.input.messages": messages}
+        ):
+            pass
+    assert emet_sdk.flush(5)
+    assert [(r["status"], r["reason"]) for r in results] == [("sent", "")]
+    [post] = posts
+    tool, chat = (next(s for s in post["batch"]["spans"] if s["kind"] == kind) for kind in ("tool", "model"))
+    assert chat["payload"]["input_messages"][0]["parts"][0]["content"] == "What did we spend?"
+    assert tool["payload"]["arguments"] == {"q": "spend"}
+    assert "correcthorse" not in json.dumps(post["batch"])
+    assert tool["payload"]["result"].startswith("[application/json not sent: ") == (levels > 200)
+    assert tool in json.loads(payload_file.read_text())["spans"]
+
+
 def test_a_failing_on_delivery_is_caught(posts: list[dict[str, Any]], caplog: pytest.LogCaptureFixture) -> None:
     def broken(result: DeliveryResult) -> None:
         raise RuntimeError("boom")

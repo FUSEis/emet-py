@@ -19,7 +19,15 @@ from emet_sdk._hiding import Hiding, count
 from emet_sdk._ids import CONVERSATION_ID_MAX, SPAN_ID_MAX, TRACE_ID_MAX, bounded, identifier
 from emet_sdk._masking import HIDDEN_TOOL_ERROR, HIDE_PLACEHOLDERS, Redaction
 from emet_sdk._processor import CapturedTurn
-from emet_sdk._redact import Scrubber, clean_text, media_descriptor
+from emet_sdk._redact import (
+    JSON_DEPTH_MAX,
+    NESTED_TOO_DEEP,
+    Scrubber,
+    clean_text,
+    load_json,
+    media_descriptor,
+    nests_deeper,
+)
 from emet_sdk._version import VERSION
 
 logger = logging.getLogger("emet_sdk")
@@ -439,7 +447,7 @@ def _decode(value: Any) -> Any:
     """Returns a JSON attribute as the value it encodes, or the raw value when it is not JSON."""
     if isinstance(value, str):
         try:
-            return json.loads(value)
+            return load_json(value)
         except ValueError:
             return value
     if isinstance(value, Sequence):
@@ -454,7 +462,14 @@ def _object_or_string(value: Any) -> Any:
         return decoded if isinstance(decoded, dict) else value
     if isinstance(value, dict) or value is None:
         return value
-    return json.dumps(value, ensure_ascii=False, default=str)
+    return _json_text(value)
+
+
+def _json_text(value: Any) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except RecursionError:
+        return NESTED_TOO_DEEP
 
 
 def _payload(
@@ -508,6 +523,9 @@ def _payload(
                 count(scrub.counts, "user_messages")
             payload["query"] = query
         items = _decode(attrs.get(f"{prefix}documents" if kind == "retrieval" else f"{prefix}records"))
+        if isinstance(items, str) and items.lstrip().startswith("[") and nests_deeper(items, JSON_DEPTH_MAX):
+            # Not decoded: the Scrubber describes it
+            items = [items] if kind == "retrieval" else [{"content": items}]
         if isinstance(items, list):
             if redaction is not None and redaction.hides("retrieval_documents"):
                 placeholder = HIDE_PLACEHOLDERS["retrieval_documents"]
@@ -563,7 +581,7 @@ def _part(raw: dict[str, Any]) -> dict[str, Any]:
         part["content"] = media_descriptor(str(media), part["content"])
     for key in ("type", "content", "name", "role"):
         if key in part and part[key] is not None and not isinstance(part[key], str):
-            part[key] = json.dumps(part[key], ensure_ascii=False, default=str)
+            part[key] = _json_text(part[key])
     if "id" in part and part["id"] is not None:
         part["id"] = str(part["id"])
     return part
