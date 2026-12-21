@@ -24,11 +24,12 @@ your app ── turn() ──┐
 - **Only GenAI spans are kept**: those with a `gen_ai.operation.name`. A kept span whose parent was dropped reattaches to its nearest kept ancestor.
 - **The agent span becomes the turn.** When the top of the tree is a bare model or tool call, a synthetic turn span is added above it, so its content is kept. The turn runs from the first span's start to the last span's end.
 - **The final output** is the last model call that finished normally with text and no tool call. Normal is the provider's own word for it, such as `stop`, Gemini's `STOP` or Anthropic's `end_turn`, read from `gen_ai.response.finish_reasons`, then `anthropic.message.stop_reason`, then the output message. A call that records no reason counts as normal, and the decision reads the reason before masking.
+- **A tool's result** is read from `gen_ai.tool.call.result`, or else from `anthropic.tool_result.content`, where Anthropic's tool runner records it as content blocks. The blocks are unwrapped to the tool's own value, as they are inside a message. A tool span with `anthropic.content.truncated` is sent with `is_truncated`, since its result may have lost blocks to the Anthropic SDK's content limit.
 - **The conversation id comes from `turn()`**, never from the spans: Pydantic AI generates a fresh one per run when the app passes none.
 - **Identifiers** outside Emet's charset are sent as a readable prefix and a hash, so two distinct ids never collide.
 - **Redaction** (`_redact.py`) removes secrets from every string the envelope carries and counts what it replaced. The customer's masking rules run only on the values the app supplied; `_envelope.py` walks each payload by its declared shape and hands the rules no field name, role, part type, finish reason or paired id.
 
-The mapping is pinned by fixtures: spans recorded from real Pydantic AI runs and Anthropic SDK calls, and the envelope each must build (`tests/fixtures/`). Emet keeps byte-identical copies of the Pydantic AI ones and posts them through its real endpoint, so a change to either side's reading of the format fails a test before it reaches a customer.
+The mapping is pinned by fixtures: spans recorded from real Pydantic AI runs and Anthropic SDK calls, one of them a tool runner turn, and the envelope each must build (`tests/fixtures/`). Emet keeps byte-identical copies of the Pydantic AI ones and posts them through its real endpoint, so a change to either side's reading of the format fails a test before it reaches a customer.
 
 ## Sending
 
