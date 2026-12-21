@@ -159,9 +159,46 @@ To read a report later, from a job or another request, store the `trace` of the 
 
 [`emet-cli`](https://github.com/FUSEis/emet-py/blob/main/cli/README.md) can do this setup with your coding agent, and tells you whether a turn reached Emet whole.
 
+### Claude on Vertex AI, with one OpenTelemetry pipeline
+
+The Anthropic SDK writes a span for each request on its own, so there is nothing to add to your Claude calls. Your app keeps one tracing pipeline: its exporters, such as an OTLP backend, and Emet receive the same spans, plus one `execute_tool` span for each `tool_call()` you add. [examples/fastapi-claude-vertex](https://github.com/FUSEis/emet-py/tree/main/examples/fastapi-claude-vertex) runs this offline.
+
+```python
+import emet_sdk
+from anthropic.lib.vertex import AsyncAnthropicVertex
+from opentelemetry import trace
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.sdk.trace.sampling import ALWAYS_ON, ParentBased
+
+# 1. Your own provider and exporters
+provider = TracerProvider(sampler=ParentBased(ALWAYS_ON))
+provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))  # reads OTEL_EXPORTER_OTLP_ENDPOINT
+trace.set_tracer_provider(provider)
+
+# 2. Emet joins that provider
+emet_sdk.configure(service_name="orchestrator")
+
+# 3. Claude records the content of each call; it uses the global provider
+claude = AsyncAnthropicVertex(
+    project_id="my-project", region="global", open_telemetry={"traces": {"content_mode": "content"}}
+)
+
+thread = claude.with_options(open_telemetry={**claude.open_telemetry, "conversation_id": thread_id})
+```
+
+- **Set up the provider first, then `configure()`.** OpenTelemetry keeps the first provider set and only logs a warning for a later one. `configure()` adds Emet to your provider, and does not claim the global slot, so your exporters keep working. If your app sets its provider after the first `turn()`, Emet has already created one and yours is ignored.
+- **Keep every agent trace sampled.** The default sampler, `ParentBased(ALWAYS_ON)`, samples every new trace. A ratio sampler such as `traceidratio` drops whole turns for every exporter, Emet included, and so does a caller's `traceparent` that is marked not sampled. A turn with no spans is skipped as `no_spans`.
+- **Set `content_mode` to `"content"` in code.** The default, `metadata_only`, leaves the prompt and the answer out of the spans, so Emet has nothing to check. Passing any `open_telemetry` option makes the client ignore every `ANTHROPIC_OPEN_TELEMETRY*` environment variable, so put the whole setting in the option. The Anthropic client and `tool_call()` use the global provider. If your app keeps its provider out of the global slot, pass it to both: `emet_sdk.configure(tracer_provider=provider)` and `open_telemetry={"tracer_provider": provider, ...}`.
+- **Trace each call once.** If a library such as OpenLLMetry or the OpenTelemetry GenAI instrumentation also traces the Anthropic SDK, each call becomes two spans and your backend counts its tokens twice. Turn one off: `open_telemetry=False` on the client, or `OTEL_PYTHON_DISABLED_INSTRUMENTATIONS=anthropic` for the instrumentation. Emet reads the SDK's span, so keep that one.
+- **Group calls with `conversation_id`.** It lands in `gen_ai.conversation.id` for your other tools, in both content modes, so never put personal data in it. `with_options()` replaces the whole option, so spread `client.open_telemetry` as above. Emet takes its conversation from `turn()`.
+- **Wrap your own tools in `tool_call()`.** The Anthropic SDK records a tool span only for `client.beta.messages.tool_runner`. A tool you run in your own loop sends no result, and without a result Emet has no evidence. See the example's `/chat` route.
+- **Your other tools see the content unmasked.** Masking and the hashed system prompt apply to what Emet sends, not to the spans your other exporters receive. Mask there too, or leave `content_mode` off for them.
+
 ## How it works
 
-- **Adds, never replaces.** `configure()` adds one span processor to your app's `TracerProvider`, and creates a provider only when the app has none. Logfire, Datadog or any other exporter keeps receiving the same spans, with the same sampling.
+- **Adds, never replaces.** `configure()` adds one span processor to your app's `TracerProvider`. Called before your app has set one, it joins the provider your app has set by the first `turn()`, and creates one only when there is still none then; until that turn there is no provider, so a span started earlier is not recorded. Logfire, Datadog or any other exporter keeps receiving the same spans, with the same sampling.
 - **Opt in per turn.** Only spans that start inside `turn()` are sent. Other agents, HTTP calls and database queries are not.
 - **Nothing written onto your spans.** The tenant, conversation and user stay inside the SDK. They never reach your other exporters, and never travel to downstream services as baggage.
 - **Never in your way.** Turns are built and sent on a background thread, and nothing that goes wrong while tracing or sending raises into your app.
@@ -172,9 +209,11 @@ To read a report later, from a job or another request, store the `trace` of the 
 
 Emet needs the content of a turn to check it: the user's question, each model call's messages, and each tool call's arguments and result. Before anything leaves the process:
 
-- **Secrets are redacted** from every string: keys and tokens of common providers (OpenAI, Anthropic, AWS, GitHub, GitLab, Slack, Stripe, Google, npm), bearer tokens, JWTs, passwords in URLs, assignments such as `DB_PASSWORD=...`, values under keys such as `password` or `api_key`, and your Emet key itself. Redaction is best effort; tell us about a pattern it misses.
+- **Secrets are redacted** from every string: keys and tokens of common providers (OpenAI, Anthropic, AWS, GitHub, GitLab, Slack, Stripe, Google, npm), bearer tokens, JWTs, passwords in URLs, assignments such as `DB_PASSWORD=...`, a string or number under a key such as `password` or `api_key`, and your Emet key itself. A list or object under such a key is not replaced whole: it is read on, and a credential key inside it is caught. Redaction is best effort; tell us about a pattern it misses.
 - **The system prompt** travels as a SHA-256 hash, never as text. Context you send as a retrieval span is sent as text.
 - **Images and files** sent inline are replaced by their type, size and digest.
+- **JSON sent as text**, such as a tool result that holds a list of rows, is read, so a value under a key such as `password` is redacted inside it too. The secret patterns run on its decoded strings as well, so an escape such as `\/` or `\"` does not hide a secret from them. JSON text in which an object repeats a key is sent re-encoded with the last value of that key only, the one a JSON reader keeps, so an earlier value is never sent unchecked.
+- **JSON nested more than 200 levels deep** is not read, because no key inside it can be checked. Its size and SHA-256 digest take its place in tool arguments, a tool result, a text or tool-call value inside a message, a retrieval or memory query, and retrieval documents or memory records sent as one JSON array. A message list or the tool definitions nested that deeply as a whole are left out of the span, and so are documents or records that are not an array. The system prompt is hashed as the text it is. JSON wrapped in up to seven JSON strings is read, and JSON wrapped more deeply is described the same way.
 - **Errors** carry their message, never the stack trace.
 - **Span attributes** are limited to an allowlist of GenAI fields; framework dumps such as Pydantic AI's message history are dropped.
 
@@ -242,7 +281,7 @@ A security team can switch on hiding without a code change: `EMET_HIDE_TOOL_ARGU
 
 | | |
 | --- | --- |
-| `configure(*, service_name=None, on_delivery=None, endpoint=None, redaction=None, on_payload=None, dry_run=False)` | Adds Emet to the global `TracerProvider`. Call once at startup; later calls do nothing. `service_name` names the app in Emet. `on_delivery` receives each turn's delivery result on the SDK's thread. `on_payload` receives a copy of each turn as it leaves, and an error it raises is logged, never stops the turn. `dry_run` sends nothing and needs no key. `endpoint` takes only production or a localhost address, and any other value raises `ValueError` at startup; without one, the SDK uses `EMET_ENDPOINT`, then production. `redaction` masks your own data before it is sent. A tracer provider that cannot take a span processor turns Emet off, with one log line. |
+| `configure(*, service_name=None, on_delivery=None, endpoint=None, redaction=None, on_payload=None, dry_run=False, tracer_provider=None)` | Adds Emet to the global `TracerProvider`, or to `tracer_provider` when you pass one; `tool_call()` then records on it and the global one is left alone. Call once at startup; later calls do nothing. `service_name` names the app in Emet. `on_delivery` receives each turn's delivery result on the SDK's thread. `on_payload` receives a copy of each turn as it leaves, and an error it raises is logged, never stops the turn. `dry_run` sends nothing and needs no key. `endpoint` takes only production or a localhost address, and any other value raises `ValueError` at startup; without one, the SDK uses `EMET_ENDPOINT`, then production. `redaction` masks your own data before it is sent. A tracer provider that cannot take a span processor turns Emet off, with one log line. |
 | `Redaction(*, hide=(), hide_tools=(), terms=None, patterns=None, pii=(), fields=(), mask=None, key=None)` | The masking rules, described under [Masking your own data before it is sent](#masking-your-own-data-before-it-is-sent). A rule that cannot work, such as `terms` without a key or a pattern that does not compile, raises `ValueError` when it is created, and a single string where a list belongs, such as `hide_tools="crm_lookup"`, raises `TypeError`. |
 | `turn(tenant_ref, conversation_id, user=None)` | A context manager or decorator, sync or async, around one turn of your agent. `tenant_ref` is the External ID of the Team in Emet; `conversation_id` is your app's own thread id; `user` is who asked. It takes strings, integers and UUIDs, such as `thread.id` from your database; a value of any other type counts as missing. An empty or `None` `tenant_ref` or `conversation_id` never raises: the agent runs as usual and the turn is reported as skipped. |
 | `report(turn, *, timeout) -> ReportResult` | Waits up to `timeout` seconds for Emet's report on a turn. `turn` is what `with turn(...) as sent` gave, asked after the block has closed, or the `trace` of a delivery result. It blocks the calling thread and never raises. A turn marked with the decorator has no `sent` value, so read its report by `trace`. |

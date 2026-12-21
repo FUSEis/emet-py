@@ -29,6 +29,8 @@
         "server.port": 443
       },
       "cache_read_tokens": 0,
+      "cache_write_1h_tokens": 256,
+      "cache_write_tokens": 1024,
       "ended_at": "2027-01-15T08:00:00.001000Z",
       "finish_reason": "max_tokens",
       "input_tokens": 1204,

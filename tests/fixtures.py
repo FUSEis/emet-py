@@ -102,8 +102,16 @@ def load_turn(data: dict[str, Any]) -> CapturedTurn:
 
 
 def _attributes(raw: dict[str, Any]) -> dict[str, Any]:
-    # JSON has no tuples; OpenTelemetry stores sequences as tuples
-    return {key: tuple(value) if isinstance(value, list) else value for key, value in raw.items()}
+    # JSON has no tuples; OpenTelemetry stores sequences, nested ones too, as tuples
+    return {key: _tuples(value) for key, value in raw.items()}
+
+
+def _tuples(value: Any) -> Any:
+    if isinstance(value, list):
+        return tuple(_tuples(v) for v in value)
+    if isinstance(value, dict):
+        return {k: _tuples(v) for k, v in value.items()}
+    return value
 
 
 def fixture_names() -> Iterable[str]:
