@@ -104,7 +104,7 @@ with emet_sdk.turn(tenant_ref=user.team_external_id, conversation_id=thread.id, 
     result = await agent.run(body.message)
 ```
 
-The span carries the documents and needs no body. They are sent as text, unlike the system prompt, and your masking rules apply to them; `hide=["retrieval_documents"]` withholds them, and then the turn cannot be checked either.
+The span carries the documents and needs no body. They are sent as text and your masking rules apply to them; `hide=["retrieval_documents"]` withholds them, and then the turn cannot be checked either.
 
 ### Read the report back
 
