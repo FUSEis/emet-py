@@ -624,3 +624,21 @@ def test_a_recorded_structured_value_nested_too_deeply_does_not_stop_the_turn(
         assert message["parts"][0]["content"] == sent_as_text(levels, kind)
     else:
         assert message["parts"][0]["content"].startswith("[application/json not sent: ")
+
+
+@pytest.mark.parametrize("redaction", POLICIES, ids=["no policy", "policy"])
+@pytest.mark.parametrize("kind", [list, dict])
+@pytest.mark.parametrize("levels", [JSON_DEPTH_MAX, SCRUB_DEPTH_MAX, 400, 5000, 100_000])
+def test_a_tool_result_kept_as_data_and_nested_too_deeply_does_not_stop_the_turn(
+    levels: int, kind: type, redaction: Redaction | None
+) -> None:
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGVsbG8gd29ybGQ="}}
+    value = structure(levels, kind, {"password": PHRASE, "files": [image]})
+    part = {"type": "tool_call_response", "id": "c1", "response": value}
+    model = op("chat", **{"gen_ai.input.messages": [{"role": "tool", "parts": [part]}]})
+    envelope = build_envelope(turn_of(AGENT, span(2, 1, "chat", model)), (), redaction)
+    sent = json.dumps(envelope)
+    assert PHRASE not in sent and "aGVsbG8gd29ybGQ=" not in sent
+    assert [entry["span_id"][-1] for entry in envelope["spans"]] == ["1", "2"]
+    [message] = envelope["spans"][1]["payload"]["input_messages"]
+    assert message["parts"][0]["response"]

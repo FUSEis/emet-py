@@ -819,14 +819,17 @@ def _file_descriptor(block: Mapping[str, Any]) -> str | None:
     return media_descriptor(str(source.get("media_type") or block["type"]), data) if isinstance(data, str) else None
 
 
-def _files_described(value: Any) -> Any:
+def _files_described(value: Any, depth: int = 0) -> Any:
     """A tool result kept as the app's data, with a descriptor in place of each file a provider block carries inline."""
     if isinstance(value, Mapping):
-        row = {key: _files_described(item) for key, item in value.items()}
+        if depth >= SCRUB_DEPTH_MAX:
+            return NESTED_TOO_DEEP
+        row = {key: _files_described(item, depth + 1) for key, item in value.items()}
         descriptor = _file_descriptor(row)
         return row if descriptor is None else {**row, "source": {**row["source"], "data": descriptor}}
     if isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray):
-        return [_files_described(item) for item in value]
+        # Past the depth the Scrubber cuts at, nothing is read, so no file is sent from there
+        return NESTED_TOO_DEEP if depth >= SCRUB_DEPTH_MAX else [_files_described(item, depth + 1) for item in value]
     return value
 
 
