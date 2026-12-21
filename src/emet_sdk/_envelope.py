@@ -61,7 +61,7 @@ NORMAL_FINISHES = frozenset({"stop", "end_turn", "stop_sequence"})
 MAX_TOKENS = 2_147_483_647
 # Keys the envelope or a GenAI library writes around the app's values. No masking rule is shown them
 MESSAGE_KEYS = ("name", "content", "tool_calls", "function_call")
-PART_KEYS = ("content", "name", "arguments", "response", "mime_type", "modality", "file_id", "uri")
+PART_KEYS = ("content", "name", "arguments", "response", "mime_type", "media_type", "modality", "file_id", "uri")
 DEFINITION_KEYS = ("name", "description", "parameters")
 ROW_KEYS = ("content", "id", "score")
 # Provider content blocks and their sources: the types whose keys and paired ids are the provider's own

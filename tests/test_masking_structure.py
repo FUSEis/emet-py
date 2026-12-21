@@ -452,3 +452,12 @@ def test_a_legacy_tool_call_type_the_app_made_up_is_masked() -> None:
     message = {"role": "assistant", "tool_calls": [{**legacy_call("call_1"), "type": "Acme"}]}
     [sent] = chat([message], Redaction(terms={"a": ["Acme"]}, key=KEY))["input_messages"]
     assert "Acme" not in json.dumps(sent) and sent["tool_calls"][0]["id"] == "call_1"
+
+
+@pytest.mark.parametrize("key", ["mime_type", "media_type"])
+def test_a_media_parts_type_key_is_never_renamed(key: str) -> None:
+    part = {"type": "image", key: "image/png", "content": "aGVsbG8="}
+    redaction = Redaction(terms={"m": ["media", "mime"]}, key=KEY)
+    [sent] = chat([{"role": "user", "parts": [part]}], redaction)["input_messages"][0]["parts"]
+    assert sorted(sent) == sorted(part) and sent["type"] == "image"
+    assert sent["content"].startswith("[image/png not sent: 5 bytes")
