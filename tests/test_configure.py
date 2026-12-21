@@ -143,7 +143,8 @@ def test_a_failure_to_join_the_provider_never_raises_into_the_app(
 def test_a_turn_opened_while_the_first_one_is_joining_waits_for_the_provider(
     posts: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    joining, release, second_started = threading.Event(), threading.Event(), threading.Event()
+    joining, release, waiting, second_started = (threading.Event() for _ in range(4))
+    held: list[bool] = []
     real_add = _configure._add_span_processor
 
     def slow_add() -> Any:
@@ -157,14 +158,34 @@ def test_a_turn_opened_while_the_first_one_is_joining_waits_for_the_provider(
             with trace.get_tracer("test").start_as_current_span("chat", attributes={"gen_ai.operation.name": "chat"}):
                 pass
 
+    class Watched:
+        """The listener's lock, saying when the second thread reaches it."""
+
+        def __init__(self, lock: Any) -> None:
+            self._lock = lock
+
+        def __enter__(self) -> None:
+            if threading.current_thread() is threads[1]:
+                held.append(self._lock.locked())
+                waiting.set()
+            self._lock.acquire()
+
+        def __exit__(self, *exc: object) -> None:
+            self._lock.release()
+
     emet_sdk.configure()
+    [listener] = _turn._listeners
+    assert isinstance(listener, _configure._AtFirstTurn)
+    listener._lock = Watched(listener._lock)  # pyright: ignore[reportAttributeAccessIssue]
     monkeypatch.setattr(_configure, "_add_span_processor", slow_add)
     threads = [threading.Thread(target=chat_turn), threading.Thread(target=second)]
     threads[0].start()
     assert joining.wait(5)
     threads[1].start()
+    assert waiting.wait(5)
     # Its spans would be lost: the provider has no Emet processor yet
-    assert not second_started.wait(0.3)
+    assert held == [True]
+    assert not second_started.is_set()
     release.set()
     for thread in threads:
         thread.join(5)
