@@ -21,7 +21,7 @@ MANIFEST_VERSION = 1
 MANIFEST_MAX_BYTES = 4096
 RESERVED_RULES = frozenset({"pattern", "term", "secret", "field", "secret_field", "email"})
 
-HIDE_CATEGORIES = ("tool_arguments", "tool_results", "retrieval_documents", "user_messages", "user")
+HIDE_CATEGORIES = ("tool_arguments", "tool_results", "retrieval_documents", "user_messages", "user", "system_prompt")
 HIDE_PLACEHOLDERS = {
     "tool_arguments": "[HIDDEN:tool_arguments]",
     "tool_results": "[HIDDEN:tool_result]",

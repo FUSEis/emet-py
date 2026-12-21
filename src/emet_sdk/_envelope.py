@@ -572,11 +572,16 @@ def _payload(
         system_texts += _part_texts(_decode(attrs.get("gen_ai.system_instructions")))
         if system_texts:
             text = clean_text("\n\n".join(system_texts))
-            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-            payload["system_instructions"] = [
-                {"type": "text", "content": text},
-                {"type": "prompt_hash", "name": "sha256", "content": digest},
-            ]
+            digest = {
+                "type": "prompt_hash",
+                "name": "sha256",
+                "content": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            }
+            if redaction is not None and redaction.hides("system_prompt"):
+                count(scrub.counts, "system_prompt")
+                payload["system_instructions"] = [digest]
+            else:
+                payload["system_instructions"] = [{"type": "text", "content": text}, digest]
         definitions = _decode(attrs.get("gen_ai.tool.definitions"))
         if isinstance(definitions, list):
             payload["tool_definitions"] = [d for d in definitions if isinstance(d, dict)]

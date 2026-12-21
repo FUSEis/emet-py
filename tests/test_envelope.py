@@ -404,6 +404,27 @@ def test_the_system_prompt_text_is_masked_and_the_hash_is_of_the_original() -> N
     assert digest["content"] == hashlib.sha256(b"Serve Acme Corp. Mail ops@acme.example.").hexdigest()
 
 
+def test_masking_rules_never_touch_the_prompt_digest_or_part_keys() -> None:
+    attrs = op("chat", **{"gen_ai.system_instructions": "Be brief."})
+    redaction = Redaction(patterns={"Num": r"\d{4,}"}, terms={"X": ["sha256", "text"]}, key="k" * 32)
+    envelope = build_envelope(turn_of(span(1, None, "chat", attrs)), (), redaction)
+    assert envelope is not None
+    text, digest = envelope["spans"][1]["payload"]["system_instructions"]
+    assert text == {"type": "text", "content": "Be brief."}
+    assert digest == {"type": "prompt_hash", "name": "sha256", "content": hashlib.sha256(b"Be brief.").hexdigest()}
+
+
+def test_hiding_the_system_prompt_sends_only_its_hash() -> None:
+    attrs = op("chat", **{"gen_ai.system_instructions": "Serve Acme Corp."})
+    envelope = build_envelope(turn_of(span(1, None, "chat", attrs)), (), Redaction(hide=["system_prompt"]))
+    assert envelope is not None
+    assert envelope["spans"][1]["payload"]["system_instructions"] == [
+        {"type": "prompt_hash", "name": "sha256", "content": hashlib.sha256(b"Serve Acme Corp.").hexdigest()}
+    ]
+    assert "Acme Corp" not in json.dumps(envelope)
+    assert envelope["spans"][0]["attributes"]["emet.masking"]["counts"] == {"hidden:system_prompt": 1}
+
+
 def test_a_turn_the_processor_gave_up_keeps_its_reason() -> None:
     captured = turn_of(span(1, None, "chat", op("chat")))
     with pytest.raises(TurnSkipped, match="span_never_ended"):

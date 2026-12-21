@@ -34,7 +34,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
-- The system prompt is sent as text in `system_instructions`, masked by the same rules as your other text, next to its SHA-256 hash. Before, only the hash was sent.
+- **Behaviour change on upgrade:** the system prompt is now sent as text in `system_instructions`, masked by the same rules as your other text, next to its SHA-256 hash. Before, only the hash was sent. To keep sending only the hash, set `Redaction(hide=["system_prompt"])` or `EMET_HIDE_SYSTEM_PROMPT=true`.
+
+### Added
+
+- `hide=["system_prompt"]` withholds the system prompt text and sends only its hash.
 
 ## [0.2.0] - 2026-12-18
 
