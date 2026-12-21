@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -730,6 +731,8 @@ def _file_descriptor(block: Mapping[str, Any]) -> str | None:
     if block.get("type") not in FILE_BLOCK_TYPES or not isinstance(source, Mapping):
         return None
     data = source.get("data")
+    if isinstance(data, bytes | bytearray):
+        data = base64.b64encode(data).decode("ascii")
     return media_descriptor(str(source.get("media_type") or block["type"]), data) if isinstance(data, str) else None
 
 

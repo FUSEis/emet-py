@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
 
 import pytest
 
 from emet_sdk import Redaction
-from emet_sdk._envelope import build_envelope, masking_counts
+from emet_sdk._envelope import _file_descriptor, _files_described, build_envelope, masking_counts
 from emet_sdk._redact import media_descriptor
 from tests.test_envelope import op, span, turn_of
 
@@ -595,6 +596,19 @@ def test_a_file_in_a_list_kept_as_the_apps_data_is_described_not_sent(redaction:
     ]
     assert tool_response({"chart": IMAGE, "rows": 2}, redaction) == {"chart": described(IMAGE), "rows": 2}
     assert json.loads(tool_response([noted], redaction, key="result")) == [described(noted)]
+
+
+def test_a_file_held_as_bytes_is_described_not_sent() -> None:
+    # Only structured span values carry bytes, so this checks the walker itself
+    raw = b"\x89PNG\r\n\x1a\n"
+    source: dict[str, Any] = {"type": "base64", "media_type": "image/png", "data": raw}
+    image: dict[str, Any] = {"type": "image", "source": source}
+    expected = f"[image/png not sent: {len(raw)} bytes, sha256 {hashlib.sha256(raw).hexdigest()}]"
+    assert _files_described([image, {"type": "error"}]) == [
+        {"type": "image", "source": {**source, "data": expected}},
+        {"type": "error"},
+    ]
+    assert _file_descriptor({**image, "source": {**source, "data": bytearray(raw)}}) == expected
 
 
 def test_a_list_a_tool_returned_through_pydantic_ai_stays_a_list() -> None:
