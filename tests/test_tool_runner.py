@@ -13,6 +13,7 @@ from emet_sdk import Redaction
 from emet_sdk._envelope import build_envelope, masking_counts
 from emet_sdk._masking import HIDE_PLACEHOLDERS, from_environment
 from emet_sdk._redact import media_descriptor
+from tests.fixtures import load_turn, read
 from tests.test_envelope import op, span, turn_of
 from tests.test_masking_structure import assert_backend_accepts
 
@@ -204,3 +205,15 @@ def test_a_tool_the_runner_reports_failed_is_a_failed_tool() -> None:
     tool = build_envelope(turn_of(*spans))["spans"][1]
     assert (tool["status"], tool["error_type"]) == ("error", "tool_error")
     assert tool["payload"] == {"result": "ValueError: no rows"}
+
+
+def test_a_recorded_tool_runner_turn_has_its_result_and_its_answer() -> None:
+    envelope = build_envelope(load_turn(read("anthropic_tool_runner", "spans")))
+    assert_backend_accepts(envelope)
+    turn, first, tool, last = envelope["spans"]
+    assert (turn["kind"], turn["name"]) == ("turn", "anthropic.messages.tool_runner")
+    assert tool["kind"] == "tool" and tool["tool_name"] == "get_spend"
+    assert tool["tool_call_id"] == "toolu_01A09q90qw90lq917835lq9" and tool["status"] == "ok"
+    assert tool["payload"] == {"arguments": {"channel": "search"}, "result": {"spend": 48210.55, "currency": "USD"}}
+    assert "is_final_output" not in first and last["is_final_output"] is True
+    assert last["payload"]["output_messages"][0]["parts"][0]["content"].startswith("We spent $48,210.55")

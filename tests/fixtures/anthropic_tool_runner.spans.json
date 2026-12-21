@@ -1,0 +1,152 @@
+{
+  "spans": [
+    {
+      "attributes": {
+        "gen_ai.operation.name": "invoke_agent",
+        "gen_ai.provider.name": "anthropic",
+        "gen_ai.request.model": "claude-sonnet-4-5"
+      },
+      "end_time": 1800000000007000000,
+      "events": [],
+      "name": "anthropic.messages.tool_runner",
+      "parent_span_id": null,
+      "resource": {
+        "deployment.environment.name": "development",
+        "service.name": "support-agent",
+        "service.version": "1.4.0",
+        "telemetry.sdk.language": "python",
+        "telemetry.sdk.name": "opentelemetry"
+      },
+      "span_id": 1,
+      "start_time": 1800000000000000000,
+      "status": {
+        "code": "OK",
+        "description": null
+      }
+    },
+    {
+      "attributes": {
+        "anthropic.beta": [
+          "message-threads-2026-08-12"
+        ],
+        "anthropic.message.stop_reason": "tool_use",
+        "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"What did we spend on paid search last week?\"}]}]",
+        "gen_ai.operation.name": "chat",
+        "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Let me look that up.\"},{\"type\":\"tool_call\",\"id\":\"toolu_01A09q90qw90lq917835lq9\",\"name\":\"get_spend\",\"arguments\":{\"channel\":\"search\"}}]}]",
+        "gen_ai.provider.name": "anthropic",
+        "gen_ai.request.max_tokens": 1024,
+        "gen_ai.request.model": "claude-sonnet-4-5",
+        "gen_ai.response.id": "msg_01XFDUDYJgAACzvnptvVoYEL",
+        "gen_ai.response.model": "claude-sonnet-4-5",
+        "gen_ai.system_instructions": "[{\"type\":\"text\",\"content\":\"You answer spend questions.\"}]",
+        "gen_ai.usage.cache_read.input_tokens": 0,
+        "gen_ai.usage.cache_write.input_tokens": 1024,
+        "gen_ai.usage.input_tokens": 1204,
+        "gen_ai.usage.output_tokens": 24,
+        "http.request.method": "POST",
+        "http.response.status_code": 200,
+        "http.route": "/v1/messages",
+        "server.address": "api.anthropic.com",
+        "server.port": 443,
+        "url.full": "https://api.anthropic.com/v1/messages",
+        "url.path": "/v1/messages",
+        "url.scheme": "https"
+      },
+      "end_time": 1800000000002000000,
+      "events": [],
+      "name": "anthropic.messages.create",
+      "parent_span_id": 1,
+      "resource": {
+        "deployment.environment.name": "development",
+        "service.name": "support-agent",
+        "service.version": "1.4.0",
+        "telemetry.sdk.language": "python",
+        "telemetry.sdk.name": "opentelemetry"
+      },
+      "span_id": 2,
+      "start_time": 1800000000001000000,
+      "status": {
+        "code": "OK",
+        "description": null
+      }
+    },
+    {
+      "attributes": {
+        "anthropic.tool_result.content": "[{\"type\":\"text\",\"text\":\"{\\\"spend\\\": 48210.55, \\\"currency\\\": \\\"USD\\\"}\"}]",
+        "gen_ai.operation.name": "execute_tool",
+        "gen_ai.provider.name": "anthropic",
+        "gen_ai.tool.call.arguments": "{\"channel\":\"search\"}",
+        "gen_ai.tool.call.id": "toolu_01A09q90qw90lq917835lq9",
+        "gen_ai.tool.description": "Returns spend for a channel.",
+        "gen_ai.tool.name": "get_spend",
+        "gen_ai.tool.type": "function"
+      },
+      "end_time": 1800000000004000000,
+      "events": [],
+      "name": "anthropic.custom_tool_use get_spend",
+      "parent_span_id": 1,
+      "resource": {
+        "deployment.environment.name": "development",
+        "service.name": "support-agent",
+        "service.version": "1.4.0",
+        "telemetry.sdk.language": "python",
+        "telemetry.sdk.name": "opentelemetry"
+      },
+      "span_id": 3,
+      "start_time": 1800000000003000000,
+      "status": {
+        "code": "OK",
+        "description": null
+      }
+    },
+    {
+      "attributes": {
+        "anthropic.beta": [
+          "message-threads-2026-08-12"
+        ],
+        "anthropic.message.stop_reason": "end_turn",
+        "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"tool_call_response\",\"id\":\"toolu_01A09q90qw90lq917835lq9\",\"response\":[{\"type\":\"text\",\"text\":\"{\\\"spend\\\": 48210.55, \\\"currency\\\": \\\"USD\\\"}\"}]}]}]",
+        "gen_ai.operation.name": "chat",
+        "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"We spent $48,210.55 on paid search last week.\"}]}]",
+        "gen_ai.provider.name": "anthropic",
+        "gen_ai.request.max_tokens": 1024,
+        "gen_ai.request.model": "claude-sonnet-4-5",
+        "gen_ai.response.id": "msg_01Aq9w938a90dw8q",
+        "gen_ai.response.model": "claude-sonnet-4-5",
+        "gen_ai.usage.cache_read.input_tokens": 0,
+        "gen_ai.usage.cache_write.input_tokens": 1024,
+        "gen_ai.usage.input_tokens": 1204,
+        "gen_ai.usage.output_tokens": 24,
+        "http.request.method": "POST",
+        "http.response.status_code": 200,
+        "http.route": "/v1/messages",
+        "server.address": "api.anthropic.com",
+        "server.port": 443,
+        "url.full": "https://api.anthropic.com/v1/messages",
+        "url.path": "/v1/messages",
+        "url.scheme": "https"
+      },
+      "end_time": 1800000000006000000,
+      "events": [],
+      "name": "anthropic.messages.create",
+      "parent_span_id": 1,
+      "resource": {
+        "deployment.environment.name": "development",
+        "service.name": "support-agent",
+        "service.version": "1.4.0",
+        "telemetry.sdk.language": "python",
+        "telemetry.sdk.name": "opentelemetry"
+      },
+      "span_id": 4,
+      "start_time": 1800000000005000000,
+      "status": {
+        "code": "OK",
+        "description": null
+      }
+    }
+  ],
+  "turn": {
+    "conversation_id": "thread-7",
+    "tenant_ref": "team_editorial"
+  }
+}
