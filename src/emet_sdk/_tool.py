@@ -10,6 +10,7 @@ from typing import Any
 from opentelemetry import trace
 from opentelemetry.trace import Span, Tracer
 
+from emet_sdk import _configure
 from emet_sdk._redact import NESTED_TOO_DEEP
 from emet_sdk._version import VERSION
 
@@ -28,7 +29,8 @@ class ToolCall:
 
 
 def tracer() -> Tracer:
-    return trace.get_tracer(TRACER_NAME, VERSION)
+    provider = _configure._tracer_provider  # pyright: ignore[reportPrivateUsage]
+    return trace.get_tracer(TRACER_NAME, VERSION, tracer_provider=provider)
 
 
 class tool_call:

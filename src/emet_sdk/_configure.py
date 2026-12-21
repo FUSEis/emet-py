@@ -43,6 +43,7 @@ EXIT_FLUSH_SECONDS = 5.0
 
 _lock = threading.Lock()
 _processor: EmetSpanProcessor | None = None
+_tracer_provider: trace.TracerProvider | None = None
 _worker: Worker | None = None
 _reports: Reports | None = None
 _dry_run = False
@@ -157,10 +158,14 @@ class _Pipeline:
             logger.warning("Emet received turn %s, but %s", trace_id, "; ".join(problems))
 
 
-def _add_span_processor() -> Callable[[EmetSpanProcessor], object] | None:
-    """The global provider's add_span_processor, or None, said once, when it has none."""
+def _add_span_processor(
+    provider: trace.TracerProvider | None = None,
+) -> Callable[[EmetSpanProcessor], object] | None:
+    """The add_span_processor of the given provider, or of the global one, or None, said once, when it has none."""
     global _said_bad_provider
-    provider = trace.get_tracer_provider()
+    given = provider is not None
+    if provider is None:
+        provider = trace.get_tracer_provider()
     # Not an isinstance check: Logfire's provider wraps the SDK's without subclassing it
     add_span_processor = getattr(provider, "add_span_processor", None)
     if callable(add_span_processor):
@@ -168,9 +173,11 @@ def _add_span_processor() -> Callable[[EmetSpanProcessor], object] | None:
     if not _said_bad_provider:
         _said_bad_provider = True
         logger.error(
-            "Emet is off: the app's tracer provider, %s, cannot take a span processor. "
-            "Set an opentelemetry.sdk.trace.TracerProvider before calling emet_sdk.configure().",
+            "Emet is off: the app's tracer provider, %s, cannot take a span processor. %s",
             type(provider).__name__,
+            "Pass an opentelemetry.sdk.trace.TracerProvider as tracer_provider."
+            if given
+            else "Set an opentelemetry.sdk.trace.TracerProvider before calling emet_sdk.configure().",
         )
     return None
 
@@ -235,10 +242,12 @@ def configure(
     redaction: Redaction | None = None,
     on_payload: Callable[[Payload], None] | None = None,
     dry_run: bool = False,
+    tracer_provider: trace.TracerProvider | None = None,
 ) -> None:
     """Adds Emet to the global TracerProvider, creating an SDK provider when the app has none.
 
-    Reads the key from EMET_APPLICATION_KEY; without it, logs that Emet is off and does nothing else. Call it after
+    Reads the key from EMET_APPLICATION_KEY; without it, logs that Emet is off and only keeps tracer_provider for
+    tool_call(). Call it after
     the app's own tracing setup, such as logfire.configure(). Called before it, Emet joins the provider the app has
     set by the first turn(), and creates one only when there is still none; a span started before that turn is not
     recorded. An app that already exports elsewhere keeps doing so, with the same sampling. Calling it again does
@@ -250,17 +259,25 @@ def configure(
     variables can add hiding to it. A turn its mask function fails on is skipped, never sent unmasked.
     on_payload receives a copy of each turn after every masking rule, before it is split into batches and sent.
     dry_run builds and masks each turn but never sends it, and needs no key.
+    tracer_provider is for an app that keeps its provider out of the global slot: Emet joins that provider at once,
+    tool_call() records on it, and the global one is left alone; a later call without one keeps it. Pass the same one
+    to your model client.
     """
-    global _processor, _worker, _reports, _dry_run, _said_off, _said_bad_endpoint, _said_bad_provider
+    global _processor, _worker, _reports, _dry_run, _tracer_provider
+    global _said_off, _said_bad_endpoint, _said_bad_provider
+    if isinstance(tracer_provider, trace.ProxyTracerProvider):
+        tracer_provider = None
     # An explicit bad endpoint raises here, before anything is installed
     origin, source = resolve_endpoint(endpoint, None) if endpoint is not None else (DEFAULT_ENDPOINT, "")
-    try:
-        redaction = from_environment(redaction)
-    except ValueError as error:
-        logger.error("Emet is off: %s", error)
-        return
     with _lock:
         if _processor is not None:
+            return
+        if tracer_provider is not None:
+            _tracer_provider = tracer_provider
+        try:
+            redaction = from_environment(redaction)
+        except ValueError as error:
+            logger.error("Emet is off: %s", error)
             return
         if endpoint is None:
             try:
@@ -282,8 +299,8 @@ def configure(
                 logger.warning(OFF_MESSAGE)
             return
         # No provider yet: the app may still set its own, so Emet joins at the first turn
-        deferred = isinstance(trace.get_tracer_provider(), trace.ProxyTracerProvider)
-        add_span_processor = None if deferred else _add_span_processor()
+        deferred = tracer_provider is None and isinstance(trace.get_tracer_provider(), trace.ProxyTracerProvider)
+        add_span_processor = None if deferred else _add_span_processor(tracer_provider)
         if not deferred and add_span_processor is None:
             return
         reports = Reports(origin, key)

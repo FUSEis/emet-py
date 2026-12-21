@@ -33,6 +33,7 @@ def reset_globals(timeout: float = 5) -> None:
     trace._TRACER_PROVIDER_SET_ONCE = Once()
     trace._TRACER_PROVIDER = None
     _configure._processor = None
+    _configure._tracer_provider = None
     _configure._worker = None
     _configure._reports = None
     _configure._dry_run = False
@@ -273,6 +274,97 @@ def test_uses_the_provider_another_thread_set_first(
     assert attached(theirs)
     assert emet_sdk.flush(5)
     assert len(posts) == 1
+
+
+def private_turn(provider: TracerProvider) -> None:
+    with (
+        emet_sdk.turn("team", "thread-1"),
+        provider.get_tracer("test").start_as_current_span("chat", attributes={"gen_ai.operation.name": "chat"}),
+        emet_sdk.tool_call("get_spend", call_id="toolu_1") as call,
+    ):
+        call.result("48210.55")
+
+
+def test_a_provider_passed_in_is_joined_at_once_and_the_global_one_is_left_alone(
+    posts: list[dict[str, Any]],
+) -> None:
+    theirs, exporter = TracerProvider(), InMemorySpanExporter()
+    theirs.add_span_processor(SimpleSpanProcessor(exporter))
+    emet_sdk.configure(tracer_provider=theirs)
+    assert attached(theirs)
+    assert _turn._listeners == [_configure._processor]
+    private_turn(theirs)
+    assert emet_sdk.flush(5)
+    assert isinstance(trace.get_tracer_provider(), trace.ProxyTracerProvider)
+    # tool_call() records on the same provider, so the app's exporter and Emet both get the tool span
+    assert [span.name for span in exporter.get_finished_spans()] == ["execute_tool get_spend", "chat"]
+    [post] = posts
+    assert [span["kind"] for span in post["batch"]["spans"]] == ["model", "tool", "turn"]
+
+
+def test_a_provider_passed_in_and_set_as_the_global_one_later_is_joined_once(
+    posts: list[dict[str, Any]], caplog: pytest.LogCaptureFixture
+) -> None:
+    theirs = TracerProvider()
+    emet_sdk.configure(tracer_provider=theirs)
+    trace.set_tracer_provider(theirs)
+    emet_sdk.configure()
+    emet_sdk.configure(tracer_provider=theirs)
+    private_turn(theirs)
+    chat_turn()
+    assert theirs._active_span_processor._span_processors.count(_configure._processor) == 1
+    assert emet_sdk.flush(5)
+    assert [len(post["batch"]["spans"]) for post in posts] == [3, 2]
+    assert "Overriding of current TracerProvider" not in caplog.text
+
+
+def test_a_provider_passed_in_wins_over_another_global_one(posts: list[dict[str, Any]]) -> None:
+    theirs, other = TracerProvider(), TracerProvider()
+    trace.set_tracer_provider(other)
+    emet_sdk.configure(tracer_provider=theirs)
+    assert attached(theirs)
+    assert not attached(other)
+    private_turn(theirs)
+    assert emet_sdk.flush(5)
+    assert [span["kind"] for span in posts[0]["batch"]["spans"]] == ["model", "tool", "turn"]
+
+
+def test_the_global_proxy_passed_in_means_the_global_provider(posts: list[dict[str, Any]]) -> None:
+    emet_sdk.configure(tracer_provider=trace.get_tracer_provider())
+    theirs = TracerProvider()
+    trace.set_tracer_provider(theirs)
+    chat_turn()
+    assert attached(theirs)
+    assert emet_sdk.flush(5)
+    assert len(posts) == 1
+
+
+def test_a_provider_passed_in_that_cannot_take_a_processor_turns_emet_off(caplog: pytest.LogCaptureFixture) -> None:
+    emet_sdk.configure(tracer_provider=trace.NoOpTracerProvider())
+    assert _configure._processor is None
+    assert _turn._listeners == []
+    assert "NoOpTracerProvider, cannot take a span processor. Pass an opentelemetry.sdk" in caplog.text
+    assert isinstance(trace.get_tracer_provider(), trace.ProxyTracerProvider)
+
+
+def test_without_a_key_tool_calls_still_go_to_the_provider_passed_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("EMET_APPLICATION_KEY")
+    theirs, exporter = TracerProvider(), InMemorySpanExporter()
+    theirs.add_span_processor(SimpleSpanProcessor(exporter))
+    emet_sdk.configure(tracer_provider=theirs)
+    assert _configure._processor is None
+    private_turn(theirs)
+    assert [span.name for span in exporter.get_finished_spans()] == ["execute_tool get_spend", "chat"]
+
+
+def test_a_later_call_without_a_provider_keeps_the_one_passed_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("EMET_APPLICATION_KEY")
+    theirs, exporter = TracerProvider(), InMemorySpanExporter()
+    theirs.add_span_processor(SimpleSpanProcessor(exporter))
+    emet_sdk.configure(tracer_provider=theirs)
+    emet_sdk.configure()
+    private_turn(theirs)
+    assert [span.name for span in exporter.get_finished_spans()] == ["execute_tool get_spend", "chat"]
 
 
 def test_calling_it_again_does_nothing() -> None:
@@ -826,6 +918,18 @@ def test_a_bad_hiding_variable_turns_emet_off_without_raising(
     emet_sdk.configure()
     assert _configure._processor is None  # pyright: ignore[reportPrivateUsage]
     assert "Emet is off: EMET_HIDE_USER must be true or false" in caplog.text
+
+
+def test_a_bad_hiding_variable_still_sends_tool_calls_to_the_provider_passed_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EMET_HIDE_USER", "enabled")
+    theirs, exporter = TracerProvider(), InMemorySpanExporter()
+    theirs.add_span_processor(SimpleSpanProcessor(exporter))
+    emet_sdk.configure(tracer_provider=theirs)
+    assert _configure._processor is None  # pyright: ignore[reportPrivateUsage]
+    private_turn(theirs)
+    assert [span.name for span in exporter.get_finished_spans()] == ["execute_tool get_spend", "chat"]
 
 
 def test_a_conversation_without_evidence_is_logged_with_both_fixes(
