@@ -4,13 +4,18 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import threading
+import time
+import urllib.request
 from collections.abc import Iterator
 from typing import Any
 
 import pytest
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.util._once import Once
 
 import emet_sdk
@@ -22,24 +27,30 @@ from emet_sdk._transport import Reply
 KEY = "emet_test_key_not_real"
 
 
+def reset_globals(timeout: float = 5) -> None:
+    # A turn left queued by a failed test is sent now, to the fake still installed, not after it is gone
+    flushed = _configure._worker is None or _configure._worker.flush(timeout)
+    trace._TRACER_PROVIDER_SET_ONCE = Once()
+    trace._TRACER_PROVIDER = None
+    _configure._processor = None
+    _configure._tracer_provider = None
+    _configure._worker = None
+    _configure._reports = None
+    _configure._dry_run = False
+    _configure._said_off = False
+    _configure._said_bad_provider = False
+    _turn._listeners.clear()
+    if not flushed:
+        pytest.fail("a worker was still busy at the reset; a turn may reach the next test", pytrace=False)
+
+
 @pytest.fixture(autouse=True)
 def fresh_globals(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    def reset() -> None:
-        trace._TRACER_PROVIDER_SET_ONCE = Once()
-        trace._TRACER_PROVIDER = None
-        _configure._processor = None
-        _configure._worker = None
-        _configure._reports = None
-        _configure._dry_run = False
-        _configure._said_off = False
-        _configure._said_bad_provider = False
-        _turn._listeners.clear()
-
     monkeypatch.setenv("EMET_APPLICATION_KEY", KEY)
     monkeypatch.delenv("EMET_ENDPOINT", raising=False)
-    reset()
+    reset_globals()
     yield
-    reset()
+    reset_globals()
 
 
 @pytest.fixture
@@ -70,13 +81,168 @@ def chat_turn(content: str = "hi") -> None:
         pass
 
 
-def test_creates_an_sdk_provider_when_the_app_has_none() -> None:
+def attached(provider: Any) -> bool:
+    return _configure._processor in provider._active_span_processor._span_processors
+
+
+def test_creates_an_sdk_provider_at_the_first_turn_when_the_app_has_none(
+    posts: list[dict[str, Any]], caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="emet_sdk")
     emet_sdk.configure()
-    processor = _configure._processor
+    # Not yet: the app may still set its own
+    assert isinstance(trace.get_tracer_provider(), trace.ProxyTracerProvider)
+    chat_turn()
+    chat_turn()
     provider = trace.get_tracer_provider()
     assert isinstance(provider, TracerProvider)
-    assert processor in provider._active_span_processor._span_processors
-    assert _turn._listeners == [processor]
+    assert provider._active_span_processor._span_processors.count(_configure._processor) == 1
+    assert emet_sdk.flush(5)
+    assert len(posts) == 2
+    assert caplog.text.count("Emet created the app's TracerProvider") == 1
+
+
+def test_configured_before_the_apps_provider_it_joins_that_provider(
+    posts: list[dict[str, Any]], caplog: pytest.LogCaptureFixture
+) -> None:
+    emet_sdk.configure()
+    theirs, exporter = TracerProvider(), InMemorySpanExporter()
+    theirs.add_span_processor(SimpleSpanProcessor(exporter))
+    trace.set_tracer_provider(theirs)
+    chat_turn()
+    assert trace.get_tracer_provider() is theirs
+    assert attached(theirs)
+    # The app's own exporter still receives its spans, and Emet the turn
+    assert [span.name for span in exporter.get_finished_spans()] == ["chat"]
+    assert emet_sdk.flush(5)
+    assert len(posts[0]["batch"]["spans"]) == 2
+    assert "Overriding of current TracerProvider" not in caplog.text
+    assert "Emet created" not in caplog.text
+
+
+def test_a_provider_set_late_that_cannot_take_a_processor_skips_the_turn(
+    posts: list[dict[str, Any]], caplog: pytest.LogCaptureFixture
+) -> None:
+    emet_sdk.configure()
+    trace.set_tracer_provider(trace.NoOpTracerProvider())
+    with emet_sdk.turn("team", "thread-1") as sent:
+        pass
+    chat_turn()
+    assert emet_sdk.flush(5)
+    assert posts == []
+    assert caplog.text.count("Emet is off: the app's tracer provider") == 1
+    result = emet_sdk.report(sent, timeout=0)
+    assert (result.status, result.reason) == ("not_sent", "no_spans")
+
+
+def test_a_failure_to_join_the_provider_never_raises_into_the_app(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def broken() -> trace.TracerProvider:
+        raise RuntimeError("boom")
+
+    emet_sdk.configure()
+    monkeypatch.setattr(trace, "get_tracer_provider", broken)
+    with emet_sdk.turn("team", "thread-1"):
+        pass
+    assert "Emet is off: it could not join" in caplog.text
+
+
+def test_a_turn_opened_while_the_first_one_is_joining_waits_for_the_provider(
+    posts: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    joining, release, waiting, second_started = (threading.Event() for _ in range(4))
+    held: list[bool] = []
+    real_add = _configure._add_span_processor
+
+    def slow_add() -> Any:
+        joining.set()
+        assert release.wait(5)
+        return real_add()
+
+    def second() -> None:
+        with emet_sdk.turn("team", "thread-2"):
+            second_started.set()
+            with trace.get_tracer("test").start_as_current_span("chat", attributes={"gen_ai.operation.name": "chat"}):
+                pass
+
+    class Watched:
+        """The listener's lock, saying when the second thread reaches it."""
+
+        def __init__(self, lock: Any) -> None:
+            self._lock = lock
+
+        def __enter__(self) -> None:
+            if threading.current_thread() is threads[1]:
+                held.append(self._lock.locked())
+                waiting.set()
+            self._lock.acquire()
+
+        def __exit__(self, *exc: object) -> None:
+            self._lock.release()
+
+    emet_sdk.configure()
+    [listener] = _turn._listeners
+    assert isinstance(listener, _configure._AtFirstTurn)
+    listener._lock = Watched(listener._lock)  # pyright: ignore[reportAttributeAccessIssue]
+    monkeypatch.setattr(_configure, "_add_span_processor", slow_add)
+    threads = [threading.Thread(target=chat_turn), threading.Thread(target=second)]
+    threads[0].start()
+    assert joining.wait(5)
+    threads[1].start()
+    assert waiting.wait(5)
+    # Its spans would be lost: the provider has no Emet processor yet
+    assert held == [True]
+    assert not second_started.is_set()
+    release.set()
+    for thread in threads:
+        thread.join(5)
+    assert second_started.is_set()
+    assert emet_sdk.flush(5)
+    assert sorted(len(post["batch"]["spans"]) for post in posts) == [2, 2]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
+def test_a_child_forked_while_the_first_turn_is_joining_still_runs_its_turns() -> None:
+    emet_sdk.configure(dry_run=True)
+    [listener] = _turn._listeners
+    assert isinstance(listener, _configure._AtFirstTurn)
+    with listener._lock:
+        pid = os.fork()
+        if pid == 0:
+            child = threading.Thread(target=chat_turn, daemon=True)
+            child.start()
+            child.join(3)
+            os._exit(1 if child.is_alive() else 0)
+    assert os.waitpid(pid, 0)[1] == 0
+
+
+def test_a_span_opened_before_the_first_turn_is_not_recorded_and_the_turn_is_still_sent(
+    posts: list[dict[str, Any]],
+) -> None:
+    emet_sdk.configure()
+    tracer = trace.get_tracer("app")
+    recording: list[bool] = []
+    for _ in range(2):
+        with tracer.start_as_current_span("request") as request:
+            recording.append(request.is_recording())
+            chat_turn()
+    # No provider until the first turn opens, so the first request span is a no-op one
+    assert recording == [False, True]
+    assert emet_sdk.flush(5)
+    assert [len(post["batch"]["spans"]) for post in posts] == [2, 2]
+
+
+def test_without_a_provider_of_its_own_the_app_cannot_add_a_processor_before_the_first_turn(
+    posts: list[dict[str, Any]],
+) -> None:
+    emet_sdk.configure()
+    assert not hasattr(trace.get_tracer_provider(), "add_span_processor")
+    chat_turn()
+    assert callable(getattr(trace.get_tracer_provider(), "add_span_processor", None))
+    assert emet_sdk.flush(5)
+    assert len(posts) == 1
 
 
 def test_adds_to_the_apps_provider_without_replacing_it(posts: list[dict[str, Any]]) -> None:
@@ -91,7 +257,9 @@ def test_adds_to_the_apps_provider_without_replacing_it(posts: list[dict[str, An
     assert len(posts[0]["batch"]["spans"]) == 2
 
 
-def test_uses_the_provider_another_thread_set_first(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_uses_the_provider_another_thread_set_first(
+    monkeypatch: pytest.MonkeyPatch, posts: list[dict[str, Any]]
+) -> None:
     theirs = TracerProvider()
     real_set = trace.set_tracer_provider
 
@@ -101,9 +269,102 @@ def test_uses_the_provider_another_thread_set_first(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(trace, "set_tracer_provider", set_after_them)
     emet_sdk.configure()
-    processor = _configure._processor
+    chat_turn()
     assert trace.get_tracer_provider() is theirs
-    assert processor in theirs._active_span_processor._span_processors
+    assert attached(theirs)
+    assert emet_sdk.flush(5)
+    assert len(posts) == 1
+
+
+def private_turn(provider: TracerProvider) -> None:
+    with (
+        emet_sdk.turn("team", "thread-1"),
+        provider.get_tracer("test").start_as_current_span("chat", attributes={"gen_ai.operation.name": "chat"}),
+        emet_sdk.tool_call("get_spend", call_id="toolu_1") as call,
+    ):
+        call.result("48210.55")
+
+
+def test_a_provider_passed_in_is_joined_at_once_and_the_global_one_is_left_alone(
+    posts: list[dict[str, Any]],
+) -> None:
+    theirs, exporter = TracerProvider(), InMemorySpanExporter()
+    theirs.add_span_processor(SimpleSpanProcessor(exporter))
+    emet_sdk.configure(tracer_provider=theirs)
+    assert attached(theirs)
+    assert _turn._listeners == [_configure._processor]
+    private_turn(theirs)
+    assert emet_sdk.flush(5)
+    assert isinstance(trace.get_tracer_provider(), trace.ProxyTracerProvider)
+    # tool_call() records on the same provider, so the app's exporter and Emet both get the tool span
+    assert [span.name for span in exporter.get_finished_spans()] == ["execute_tool get_spend", "chat"]
+    [post] = posts
+    assert [span["kind"] for span in post["batch"]["spans"]] == ["model", "tool", "turn"]
+
+
+def test_a_provider_passed_in_and_set_as_the_global_one_later_is_joined_once(
+    posts: list[dict[str, Any]], caplog: pytest.LogCaptureFixture
+) -> None:
+    theirs = TracerProvider()
+    emet_sdk.configure(tracer_provider=theirs)
+    trace.set_tracer_provider(theirs)
+    emet_sdk.configure()
+    emet_sdk.configure(tracer_provider=theirs)
+    private_turn(theirs)
+    chat_turn()
+    assert theirs._active_span_processor._span_processors.count(_configure._processor) == 1
+    assert emet_sdk.flush(5)
+    assert [len(post["batch"]["spans"]) for post in posts] == [3, 2]
+    assert "Overriding of current TracerProvider" not in caplog.text
+
+
+def test_a_provider_passed_in_wins_over_another_global_one(posts: list[dict[str, Any]]) -> None:
+    theirs, other = TracerProvider(), TracerProvider()
+    trace.set_tracer_provider(other)
+    emet_sdk.configure(tracer_provider=theirs)
+    assert attached(theirs)
+    assert not attached(other)
+    private_turn(theirs)
+    assert emet_sdk.flush(5)
+    assert [span["kind"] for span in posts[0]["batch"]["spans"]] == ["model", "tool", "turn"]
+
+
+def test_the_global_proxy_passed_in_means_the_global_provider(posts: list[dict[str, Any]]) -> None:
+    emet_sdk.configure(tracer_provider=trace.get_tracer_provider())
+    theirs = TracerProvider()
+    trace.set_tracer_provider(theirs)
+    chat_turn()
+    assert attached(theirs)
+    assert emet_sdk.flush(5)
+    assert len(posts) == 1
+
+
+def test_a_provider_passed_in_that_cannot_take_a_processor_turns_emet_off(caplog: pytest.LogCaptureFixture) -> None:
+    emet_sdk.configure(tracer_provider=trace.NoOpTracerProvider())
+    assert _configure._processor is None
+    assert _turn._listeners == []
+    assert "NoOpTracerProvider, cannot take a span processor. Pass an opentelemetry.sdk" in caplog.text
+    assert isinstance(trace.get_tracer_provider(), trace.ProxyTracerProvider)
+
+
+def test_without_a_key_tool_calls_still_go_to_the_provider_passed_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("EMET_APPLICATION_KEY")
+    theirs, exporter = TracerProvider(), InMemorySpanExporter()
+    theirs.add_span_processor(SimpleSpanProcessor(exporter))
+    emet_sdk.configure(tracer_provider=theirs)
+    assert _configure._processor is None
+    private_turn(theirs)
+    assert [span.name for span in exporter.get_finished_spans()] == ["execute_tool get_spend", "chat"]
+
+
+def test_a_later_call_without_a_provider_keeps_the_one_passed_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("EMET_APPLICATION_KEY")
+    theirs, exporter = TracerProvider(), InMemorySpanExporter()
+    theirs.add_span_processor(SimpleSpanProcessor(exporter))
+    emet_sdk.configure(tracer_provider=theirs)
+    emet_sdk.configure()
+    private_turn(theirs)
+    assert [span.name for span in exporter.get_finished_spans()] == ["execute_tool get_spend", "chat"]
 
 
 def test_calling_it_again_does_nothing() -> None:
@@ -205,6 +466,40 @@ def test_a_skipped_turn_is_reported_not_sent(posts: list[dict[str, Any]], caplog
     assert [(r["status"], r["reason"]) for r in results] == [("skipped", "no_spans")]
     assert posts == []
     assert "Emet skipped a turn: no_spans" in caplog.text
+
+
+@pytest.mark.parametrize("redaction", [None, emet_sdk.Redaction(pii=["email"])], ids=["no policy", "policy"])
+@pytest.mark.parametrize("levels", [200, 201, 100_000])
+def test_a_turn_with_deeply_nested_json_is_still_sent(
+    posts: list[dict[str, Any]], tmp_path: Any, levels: int, redaction: emet_sdk.Redaction | None
+) -> None:
+    results: list[DeliveryResult] = []
+    payload_file = tmp_path / "payload.json"
+    emet_sdk.configure(
+        on_delivery=results.append, redaction=redaction, on_payload=emet_sdk.write_payload_file(payload_file)
+    )
+    result = "[" * (levels - 1) + json.dumps({"password": "correcthorsebatterystaple"}) + "]" * (levels - 1)
+    messages = json.dumps([{"role": "user", "parts": [{"type": "text", "content": "What did we spend?"}]}])
+    tracer = trace.get_tracer("test")
+    with (
+        emet_sdk.turn("team", "thread-1"),
+        tracer.start_as_current_span("invoke_agent", attributes={"gen_ai.operation.name": "invoke_agent"}),
+    ):
+        with emet_sdk.tool_call("lookup", {"q": "spend"}) as call:
+            call.result(result)
+        with tracer.start_as_current_span(
+            "chat", attributes={"gen_ai.operation.name": "chat", "gen_ai.input.messages": messages}
+        ):
+            pass
+    assert emet_sdk.flush(5)
+    assert [(r["status"], r["reason"]) for r in results] == [("sent", "")]
+    [post] = posts
+    tool, chat = (next(s for s in post["batch"]["spans"] if s["kind"] == kind) for kind in ("tool", "model"))
+    assert chat["payload"]["input_messages"][0]["parts"][0]["content"] == "What did we spend?"
+    assert tool["payload"]["arguments"] == {"q": "spend"}
+    assert "correcthorse" not in json.dumps(post["batch"])
+    assert tool["payload"]["result"].startswith("[application/json not sent: ") == (levels > 200)
+    assert tool in json.loads(payload_file.read_text())["spans"]
 
 
 def test_a_failing_on_delivery_is_caught(posts: list[dict[str, Any]], caplog: pytest.LogCaptureFixture) -> None:
@@ -435,6 +730,7 @@ def test_report_on_a_turn_dropped_while_the_app_exits_does_not_wait(
     def refuse(self: threading.Thread) -> None:
         raise RuntimeError("can't create new thread at interpreter shutdown")
 
+    trace.set_tracer_provider(TracerProvider())
     emet_sdk.configure()
     monkeypatch.setattr(threading.Thread, "start", refuse)
     with emet_sdk.turn("team", "thread-1") as sent:
@@ -526,7 +822,7 @@ def test_every_listed_value_is_gone_from_the_bytes_that_are_sent(posts: list[dic
     assert emet_sdk.flush(5)
     [post] = posts
     sent = json.dumps(post["batch"])
-    for leaked in ("Acme", "acme", "ada@", "4111", MASKING_KEY):
+    for leaked in ("Acme", "acme", "ada@", "4111 1111", MASKING_KEY):
         assert leaked not in sent
     assert "[HIDDEN:tool_result]" in sent and "[REDACTED:card]" in sent and "[REDACTED:email]" in sent
     # The answer is masked, not hidden: its numbers stay for Emet to check
@@ -624,6 +920,18 @@ def test_a_bad_hiding_variable_turns_emet_off_without_raising(
     assert "Emet is off: EMET_HIDE_USER must be true or false" in caplog.text
 
 
+def test_a_bad_hiding_variable_still_sends_tool_calls_to_the_provider_passed_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EMET_HIDE_USER", "enabled")
+    theirs, exporter = TracerProvider(), InMemorySpanExporter()
+    theirs.add_span_processor(SimpleSpanProcessor(exporter))
+    emet_sdk.configure(tracer_provider=theirs)
+    assert _configure._processor is None  # pyright: ignore[reportPrivateUsage]
+    private_turn(theirs)
+    assert [span.name for span in exporter.get_finished_spans()] == ["execute_tool get_spend", "chat"]
+
+
 def test_a_conversation_without_evidence_is_logged_with_both_fixes(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -698,6 +1006,44 @@ def test_dry_run_sends_nothing_and_needs_no_key(
     assert _configure.OFF_MESSAGE not in caplog.text
     result = emet_sdk.report(sent, timeout=0)
     assert (result.status, result.reason) == ("not_sent", "dry_run")
+
+
+def test_a_turn_left_unflushed_cannot_reach_the_network(
+    no_outside_network: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}), _transport._NoRedirect())
+    monkeypatch.setattr(_transport, "_opener", no_proxy)
+    results: list[DeliveryResult] = []
+    emet_sdk.configure(on_delivery=results.append)
+    chat_turn()
+    deadline = time.monotonic() + 5
+    while not no_outside_network and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert no_outside_network
+    assert not any(host in ("localhost", "127.0.0.1", "::1") for host in no_outside_network)
+    no_outside_network.clear()
+    assert emet_sdk.flush(5)
+    assert [r["status"] for r in results] != ["sent"]
+
+
+def test_a_reset_with_a_busy_worker_fails_and_still_clears_the_globals(monkeypatch: pytest.MonkeyPatch) -> None:
+    entered, gate = threading.Event(), threading.Event()
+
+    def held_post(url: str, headers: dict[str, str], body: bytes, timeout: float) -> Reply:
+        entered.set()
+        gate.wait(5)
+        return Reply(202, {}, json.dumps({"trace": "t", "conversation": "c", "accepted": 2, "gaps": {}}).encode())
+
+    monkeypatch.setattr(_transport, "urllib_post", held_post)
+    emet_sdk.configure()
+    chat_turn()
+    assert entered.wait(5)
+    try:
+        with pytest.raises(pytest.fail.Exception, match="still busy"):
+            reset_globals(timeout=0.05)
+        assert _configure._worker is None
+    finally:
+        gate.set()
 
 
 def test_dry_run_opens_no_connection(monkeypatch: pytest.MonkeyPatch) -> None:

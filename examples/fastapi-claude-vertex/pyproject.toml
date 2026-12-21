@@ -1,0 +1,19 @@
+[project]
+name = "emet-example-fastapi-claude-vertex"
+version = "0.0.0"
+description = "A FastAPI agent on Claude via Vertex AI, with one OpenTelemetry pipeline feeding Emet and an OTLP backend"
+requires-python = ">=3.11"
+dependencies = [
+    "anthropic[vertex]>=2.22",
+    "emet-sdk",
+    "fastapi>=0.115",
+    "opentelemetry-exporter-otlp-proto-http>=1.27",
+    "opentelemetry-instrumentation-fastapi>=0.48b0",
+    "uvicorn>=0.32",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+emet-sdk = { path = "../..", editable = true }

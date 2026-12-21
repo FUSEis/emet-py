@@ -95,6 +95,19 @@ def test_media_is_described_by_its_decoded_bytes() -> None:
     assert "5 bytes" in media_descriptor("image/png", "aGVsbG8=")
 
 
+def test_byte_media_matches_its_base64_descriptor() -> None:
+    import base64
+
+    from emet_sdk._envelope import _part  # pyright: ignore[reportPrivateUsage]
+
+    raw = b"\x89PNG" + b"A" * 5000
+    for content in (raw, bytearray(raw)):
+        part = _part({"type": "blob", "mime_type": "image/png", "content": content})
+        expected = _part({"type": "blob", "mime_type": "image/png", "content": base64.b64encode(raw).decode()})
+        assert part["content"] == expected["content"]
+        assert part["content"].startswith("[image/png not sent: 5004 bytes, sha256 ")
+
+
 def test_an_image_becomes_a_descriptor() -> None:
     model = next(s for s in tool_turn()["spans"] if s["kind"] == "model")
     blob = next(p for m in model["payload"]["input_messages"] for p in m["parts"] if p["type"] == "blob")
@@ -516,3 +529,19 @@ def test_redaction_vectors(text: str, kind: str) -> None:
     redacted, count = redact(text)
     assert f"[REDACTED:{kind}]" in redacted
     assert count == 1
+
+
+def test_structured_message_values_read_like_json_strings() -> None:
+    structured = read("gemini_api_stop_text", "spans")
+    attrs = structured["spans"][0]["attributes"]
+    attrs["gen_ai.system_instructions"] = [{"type": "text", "content": "Be brief."}]
+    as_json = json.loads(json.dumps(structured))
+    for key in ("gen_ai.input.messages", "gen_ai.output.messages", "gen_ai.system_instructions"):
+        as_json["spans"][0]["attributes"][key] = json.dumps(attrs[key])
+    nested = build_envelope(load_turn(structured))
+    flat = build_envelope(load_turn(as_json))
+    assert nested is not None and flat is not None
+    assert nested["spans"] == flat["spans"]
+    model = next(s for s in nested["spans"] if s["kind"] == "model")
+    assert model["is_final_output"] is True
+    assert model["payload"]["system_instructions"][0]["type"] == "prompt_hash"
