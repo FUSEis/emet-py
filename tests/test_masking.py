@@ -881,3 +881,16 @@ def test_a_hidden_user_message_sends_only_its_role_and_hidden_text() -> None:
     envelope = chat_turn(messages, Redaction(hide=["user_messages"]))
     assert "SECRET" not in json.dumps(envelope)
     assert envelope["spans"][1]["payload"]["input_messages"] == [{"role": "user", "content": "[HIDDEN:user_message]"}]
+
+
+def test_a_tool_message_keeps_its_call_id_whatever_the_rules() -> None:
+    messages = [
+        {"role": "tool", "tool_call_id": "call_alpha_1", "content": "ok"},
+        {"role": "tool", "tool_call_id": "call_alpha_2", "content": "ok"},
+    ]
+    envelope = chat_turn(
+        messages,
+        Redaction(patterns={"call": r"[a-z]+_[a-z]+_\d"}, terms={"Call": []}, key=KEY, fields=["tool_call_id"]),
+    )
+    sent = envelope["spans"][1]["payload"]["input_messages"]
+    assert [m["tool_call_id"] for m in sent] == ["call_alpha_1", "call_alpha_2"]

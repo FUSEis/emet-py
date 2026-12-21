@@ -54,6 +54,8 @@ dev = [
     # Records the Anthropic fixtures and runs the single-pipeline app; the fixture tests read them without it
     "anthropic==2.22.0",
     "emet-cli",
+    # The price table Emet prices with; a test checks the provider rule against it
+    "genai-prices==0.1.13",
     # The single-pipeline app; its tests skip on 3.10, which this FastAPI does not support. The OpenTelemetry ones
     # are ranges so the lowest job can pair them with its SDK
     "fastapi==0.168.3; python_version >= '3.11'",
@@ -94,7 +96,7 @@ select = ["E", "F", "W", "I", "B", "UP", "S", "BLE", "SIM", "RUF"]
 "cli/tests/**" = ["S101", "S603", "S607"]
 
 [tool.pyright]
-include = ["src", "tests", "cli/src", "cli/tests"]
+include = ["conftest.py", "src", "tests", "cli/src", "cli/tests"]
 pythonVersion = "3.10"
 typeCheckingMode = "strict"
 executionEnvironments = [
