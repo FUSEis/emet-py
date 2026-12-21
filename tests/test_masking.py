@@ -739,7 +739,8 @@ def test_hiding_leaves_the_answer_and_the_other_roles_alone() -> None:
     envelope = chat_turn(messages, Redaction(hide=["user_messages", "tool_results"]))
     payload = envelope["spans"][1]["payload"]
     assert payload["system_instructions"] == [
-        {"type": "prompt_hash", "name": "sha256", "content": hashlib.sha256(b"Be brief").hexdigest()}
+        {"type": "text", "content": "Be brief"},
+        {"type": "prompt_hash", "name": "sha256", "content": hashlib.sha256(b"Be brief").hexdigest()},
     ]
     sent = payload["input_messages"]
     hidden = "[HIDDEN:user_message]"

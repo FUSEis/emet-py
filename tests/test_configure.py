@@ -68,12 +68,14 @@ def posts(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     return seen
 
 
-def chat_turn(content: str = "hi") -> None:
+def chat_turn(content: str = "hi", system: str | None = None) -> None:
     tracer = trace.get_tracer("test")
     attributes = {
         "gen_ai.operation.name": "chat",
         "gen_ai.input.messages": json.dumps([{"role": "user", "parts": [{"type": "text", "content": content}]}]),
     }
+    if system is not None:
+        attributes["gen_ai.system_instructions"] = system
     with (
         emet_sdk.turn("team", "thread-1", user="ada@acme.example"),
         tracer.start_as_current_span("chat", attributes=attributes),
@@ -857,6 +859,19 @@ def test_a_rule_that_fails_on_the_payload_sends_nothing(
     chat_turn()
     assert emet_sdk.flush(5)
     assert (posts, [(r["status"], r["reason"]) for r in results]) == ([], [("stopped", "sdk_error")])
+
+
+def test_a_failing_mask_never_sends_the_system_prompt(posts: list[dict[str, Any]]) -> None:
+    held: list[bool] = []
+
+    def broken(envelope: dict[str, Any]) -> dict[str, Any]:
+        held.append("CLIENT SYSTEM PROMPT" in json.dumps(envelope))
+        raise RuntimeError("boom")
+
+    emet_sdk.configure(redaction=emet_sdk.Redaction(mask=broken))
+    chat_turn(system="CLIENT SYSTEM PROMPT")
+    assert emet_sdk.flush(5)
+    assert (held, posts) == ([True], [])
 
 
 def test_a_mask_that_returns_nothing_skips_the_turn(posts: list[dict[str, Any]]) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from types import MappingProxyType
 from typing import Any
@@ -449,8 +450,14 @@ def test_a_turn_with_json_nested_too_deeply_still_builds_and_keeps_its_other_spa
     descriptor = media_descriptor("application/json", text)
     by_id = {s["span_id"][-1]: s for s in envelope["spans"]}
     assert list(by_id) == ["1", "2", "3", "4", "5", "6", "7"]
-    # Messages and definitions that cannot be read are left out; the prompt is hashed as the text it is
-    assert set(by_id["2"]["payload"]) == {"system_instructions"}
+    # Messages and definitions that cannot be read are left out; the prompt text is described beside its hash
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    assert by_id["2"]["payload"] == {
+        "system_instructions": [
+            {"type": "text", "content": descriptor},
+            {"type": "prompt_hash", "name": "sha256", "content": digest},
+        ]
+    }
     assert by_id["3"]["payload"] == {"arguments": descriptor, "result": descriptor}
     # Documents and records are a list, so an array is described in their shape and an object is left out
     array = text.startswith("[")

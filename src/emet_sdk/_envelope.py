@@ -571,8 +571,12 @@ def _payload(
             payload[key] = messages
         system_texts += _part_texts(_decode(attrs.get("gen_ai.system_instructions")))
         if system_texts:
-            digest = hashlib.sha256(clean_text("\n\n".join(system_texts)).encode("utf-8")).hexdigest()
-            payload["system_instructions"] = [{"type": "prompt_hash", "name": "sha256", "content": digest}]
+            text = clean_text("\n\n".join(system_texts))
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            payload["system_instructions"] = [
+                {"type": "text", "content": text},
+                {"type": "prompt_hash", "name": "sha256", "content": digest},
+            ]
         definitions = _decode(attrs.get("gen_ai.tool.definitions"))
         if isinstance(definitions, list):
             payload["tool_definitions"] = [d for d in definitions if isinstance(d, dict)]
@@ -604,8 +608,8 @@ def _masked_payload(payload: dict[str, Any], scrub: Scrubber) -> dict[str, Any]:
         if key in ("input_messages", "output_messages"):
             out[key] = [_masked_message(message, scrub) for message in value]
         elif key == "system_instructions":
-            # The SDK's own digest, never the app's text
-            out[key] = value
+            # The prompt text is the app's; the digest is the SDK's own
+            out[key] = [part if part.get("type") == "prompt_hash" else _masked_part(part, scrub) for part in value]
         elif key == "tool_definitions":
             out[key] = [_masked(definition, scrub, DEFINITION_KEYS, fixed=("type",)) for definition in value]
         elif key in ("documents", "records"):

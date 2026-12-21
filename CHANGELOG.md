@@ -32,6 +32,10 @@ All notable changes to this project are documented here. The format follows [Kee
 - Message content recorded as nested structured values (google-genai and other OpenTelemetry GenAI instrumentations) is read like its JSON string form, so the answer text and the final output are no longer lost.
 - `configure()` called before the app sets its `TracerProvider` no longer takes the provider's place. It used to create one at once, so OpenTelemetry ignored the app's own and the app's other exporters received nothing. Emet now joins the provider the app has set by the first `turn()`, and creates one only when there is still none then. A process forked during that first turn still runs its own turns.
 
+### Changed
+
+- The system prompt is sent as text in `system_instructions`, masked by the same rules as your other text, next to its SHA-256 hash. Before, only the hash was sent.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added
