@@ -465,9 +465,45 @@ def test_a_client_term_in_a_tool_result_is_masked_once() -> None:
 def test_a_field_rule_reaches_an_unwrapped_tool_result_as_the_response() -> None:
     blocks = [{"type": "text", "text": "acme spend"}]
     assert tool_response(blocks, Redaction(fields=["response"])) == "[MASKED:response]"
-    assert tool_response(blocks, Redaction(fields=["text"])) == "acme spend"
-    rows = [{"type": "text", "text": json.dumps({"text": "acme spend", "rows": 2})}]
-    assert tool_response(rows, Redaction(fields=["text"])) == {"text": "[MASKED:text]", "rows": 2}
+    rows = [{"type": "text", "text": json.dumps({"client": "acme", "rows": 2})}]
+    assert tool_response(rows, Redaction(fields=["client"])) == {"client": "[MASKED:client]", "rows": 2}
+
+
+def test_a_field_named_text_still_masks_an_unwrapped_tool_result() -> None:
+    redaction = Redaction(fields=["text"], terms={"text co": ["Text"]}, key=KEY)
+    assert tool_response([{"type": "text", "text": "acme spend"}], redaction) == "[MASKED:text]"
+    assert tool_response([{"type": "text", "text": json.dumps({"rows": 2})}], redaction) == "[MASKED:text]"
+    blocks = [{"type": "text", "text": "a"}, {"type": "image"}, {"type": "text", "text": "b"}]
+    assert tool_response(blocks, redaction) == "[MASKED:text]\n\n[image not sent]\n\n[MASKED:text]"
+    spans = (
+        span(1, None, "invoke_agent", op("invoke_agent")),
+        model(2, "msg_1", "end_turn", [{"role": "user", "parts": [result_part("c1", "acme spend")]}], [], at=1),
+    )
+    envelope = build_envelope(turn_of(*spans), (), Redaction(fields=["text"]))
+    assert envelope["spans"][0]["attributes"]["emet.masking"]["counts"] == {"field": 1}
+    # A list that stays the app's own is counted once, as before
+    kept = [{"type": "text", "text": "a"}, {"type": "error"}]
+    assert json.loads(tool_response(kept, Redaction(fields=["text"]))) == [
+        {"type": "text", "text": "[MASKED:text]"},
+        kept[1],
+    ]
+
+
+def test_a_field_naming_a_search_result_key_masks_it_in_an_unwrapped_tool_result() -> None:
+    block = {
+        "type": "search_result",
+        "source": "kb://article-12",
+        "title": "Refund policy",
+        "content": [{"type": "text", "text": "Refunds take 5 days."}],
+    }
+    assert (
+        tool_response([block], Redaction(fields=["title"])) == "[MASKED:title]\nkb://article-12\nRefunds take 5 days."
+    )
+    assert (
+        tool_response([block], Redaction(fields=["source"])) == "Refund policy\n[MASKED:source]\nRefunds take 5 days."
+    )
+    assert tool_response([block], Redaction(fields=["text"])) == "Refund policy\nkb://article-12\n[MASKED:text]"
+    assert tool_response([block], Redaction(fields=["content"])) == "Refund policy\nkb://article-12\n[MASKED:content]"
 
 
 def test_a_file_in_a_tool_result_is_described_not_sent() -> None:

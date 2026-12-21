@@ -479,7 +479,7 @@ def _payload(
             ("input_messages", "gen_ai.input.messages"),
             ("output_messages", "gen_ai.output.messages"),
         ):
-            messages = _messages(_decode(attrs.get(attribute)))
+            messages = _messages(_decode(attrs.get(attribute)), scrub)
             if messages is None:
                 continue
             if hiding is not None:
@@ -646,7 +646,7 @@ def _part_texts(parts: Any) -> list[str]:
     ]
 
 
-def _messages(raw: Any) -> list[dict[str, Any]] | None:
+def _messages(raw: Any, scrub: Scrubber | None = None) -> list[dict[str, Any]] | None:
     """Returns the messages in the shape Emet validates, or None when the attribute holds no list."""
     if not isinstance(raw, list):
         return None
@@ -661,12 +661,12 @@ def _messages(raw: Any) -> list[dict[str, Any]] | None:
             out["finish_reason"] = message["finish_reason"]
         parts = message.get("parts")
         if isinstance(parts, list):
-            out["parts"] = [_part(p) for p in parts if isinstance(p, dict)]
+            out["parts"] = [_part(p, scrub) for p in parts if isinstance(p, dict)]
         messages.append(out)
     return messages
 
 
-def _part(raw: dict[str, Any]) -> dict[str, Any]:
+def _part(raw: dict[str, Any], scrub: Scrubber | None = None) -> dict[str, Any]:
     part = dict(raw)
     kind = part.get("type")
     # Pydantic AI names the outcome result; the convention, and Emet, read response
@@ -675,7 +675,8 @@ def _part(raw: dict[str, Any]) -> dict[str, Any]:
     if kind == "tool_call_response":
         text = _blocks_text(part.get("response"))
         if text is not None:
-            part["response"] = text
+            # A second pass, so a list that is not unwrapped counts no field
+            part["response"] = _blocks_text(part["response"], scrub) if scrub is not None else text
     for key in ("arguments", "response"):
         if key in part:
             part[key] = _object_or_string(part[key])
@@ -690,15 +691,17 @@ def _part(raw: dict[str, Any]) -> dict[str, Any]:
     return part
 
 
-def _blocks_text(value: Any) -> str | None:
-    """A tool result recorded as a list of content blocks, as plain text. None when it is any other value."""
+def _blocks_text(value: Any, scrub: Scrubber | None = None) -> str | None:
+    """A tool result recorded as a list of content blocks, as plain text. None when it is any other value.
+
+    With a scrubber, the fields rule replaces the value under a block key it names."""
     if isinstance(value, str) or not isinstance(value, Sequence) or not value:
         return None
-    texts = [_block_text(block) for block in value]
+    texts = [_block_text(block, scrub) for block in value]
     return None if None in texts else "\n\n".join(t for t in texts if t is not None)
 
 
-def _block_text(block: Any) -> str | None:
+def _block_text(block: Any, scrub: Scrubber | None = None) -> str | None:
     """One content block as text, with a descriptor in place of a file. None when it is not a content block."""
     if not isinstance(block, Mapping):
         return None
@@ -706,15 +709,23 @@ def _block_text(block: Any) -> str | None:
     if not isinstance(kind, str) or kind not in RESULT_BLOCK_KEYS or not block.keys() <= RESULT_BLOCK_KEYS[kind]:
         return None
     if kind == "text":
-        return block["text"] if isinstance(block.get("text"), str) else None
+        return _field_or(scrub, "text", block["text"]) if isinstance(block.get("text"), str) else None
     if kind == "search_result":
-        body = _blocks_text(block.get("content"))
-        head = [block.get("title"), block.get("source")]
-        return None if body is None else "\n".join([*(h for h in head if isinstance(h, str) and h), body])
+        if _blocks_text(block.get("content")) is None:
+            return None
+        head = [_field_or(scrub, key, block[key]) for key in ("title", "source") if isinstance(block.get(key), str)]
+        body = _field_or(scrub, "content", None) or _blocks_text(block["content"], scrub) or ""
+        return "\n".join([*(h for h in head if h), body])
     source = block.get("source")
     if isinstance(source, Mapping) and isinstance(source.get("data"), str):
         return media_descriptor(str(source.get("media_type") or kind), source["data"])
     return f"[{kind} not sent]"
+
+
+def _field_or(scrub: Scrubber | None, key: str, value: Any) -> Any:
+    """The fields rule's marker for a key it names, or the value."""
+    marker = scrub.field(key) if scrub is not None else None
+    return value if marker is None else marker
 
 
 def _finish_reason(attrs: Mapping[str, Any]) -> str | None:
