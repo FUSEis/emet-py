@@ -55,6 +55,7 @@ def reset_globals() -> None:
     trace._TRACER_PROVIDER_SET_ONCE = Once()
     trace._TRACER_PROVIDER = None
     _configure._processor = None
+    _configure._tracer_provider = None
     _configure._worker = None
     _configure._reports = None
     _configure._dry_run = False
@@ -147,20 +148,23 @@ def reply(body: dict[str, Any] | str) -> httpx2.Response:
     return httpx2.Response(200, json=body)
 
 
-def make_app(with_emet: bool = True) -> FastAPI:
+def make_app(with_emet: bool = True, private: TracerProvider | None = None) -> FastAPI:
     """An orchestrator that calls Claude on Vertex AI and runs its own tools between the calls."""
     tool_replies = [message("tool_use", TOOL_USE), message("end_turn", ANSWER, "msg_01Aq9w938a90dw8q")]
 
     async def tool_reply(request: httpx2.Request) -> httpx2.Response:
         return reply(tool_replies.pop(0))
 
-    # No tracer_provider: both clients use the app's global one
+    # Without tracer_provider both clients use the app's global one
+    open_telemetry: Any = {"traces": {"content_mode": "content"}}
+    if private is not None:
+        open_telemetry["tracer_provider"] = private
     claude = AsyncAnthropicVertex(
         access_token=FAKE_ACCESS,
         project_id="acme-analytics",
         region="us-east5",
         http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(tool_reply)),
-        open_telemetry={"traces": {"content_mode": "content"}},
+        open_telemetry=open_telemetry,
         max_retries=0,
     )
     streaming = AnthropicVertex(
@@ -168,7 +172,7 @@ def make_app(with_emet: bool = True) -> FastAPI:
         project_id="acme-analytics",
         region="us-east5",
         http_client=httpx2.Client(transport=httpx2.MockTransport(lambda request: reply(stream(ANSWER)))),
-        open_telemetry={"traces": {"content_mode": "content"}},
+        open_telemetry=open_telemetry,
         max_retries=0,
     )
     app = FastAPI()
@@ -225,8 +229,10 @@ class Run:
 
 
 @contextmanager
-def running(collector: Collector, emet_at: str | None) -> Generator[Run]:
-    """The app with its own tracing, and emet_sdk.configure() before it, after it, or no emet_sdk in the app at all."""
+def running(collector: Collector, emet_at: str | None, private: bool = False) -> Generator[Run]:
+    """The app with its own tracing, and emet_sdk.configure() before it, after it, or no emet_sdk in the app at all.
+
+    A private app never sets the global provider: it hands its own to each library."""
     reset_globals()
     if emet_at == "before":
         emet_sdk.configure(service_name="orchestrator")
@@ -234,11 +240,12 @@ def running(collector: Collector, emet_at: str | None) -> Generator[Run]:
     provider = TracerProvider(resource=Resource({"service.name": "orchestrator"}))
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     provider.add_span_processor(SimpleSpanProcessor(OTLPSpanExporter(endpoint=collector.endpoint)))
-    trace.set_tracer_provider(provider)
+    if not private:
+        trace.set_tracer_provider(provider)
     if emet_at == "after":
-        emet_sdk.configure(service_name="orchestrator")
-    app = make_app(with_emet=emet_at is not None)
-    FastAPIInstrumentor.instrument_app(app)
+        emet_sdk.configure(service_name="orchestrator", tracer_provider=provider if private else None)
+    app = make_app(with_emet=emet_at is not None, private=provider if private else None)
+    FastAPIInstrumentor.instrument_app(app, tracer_provider=provider if private else None)
     try:
         with TestClient(app) as client:
             yield Run(client, exporter)
@@ -360,6 +367,38 @@ def test_a_tool_turn_reaches_emet_with_its_answer_its_evidence_and_its_finish_re
     # The tool span carries the id the model asked with, so Emet can pair the two
     [request] = [part for part in asked["payload"]["output_messages"][0]["parts"] if part["type"] == "tool_call"]
     assert tool["tool_call_id"] == request["id"] == TOOL_USE[1]["id"]
+
+
+def test_an_app_that_keeps_its_provider_private_gets_the_same_spans_and_the_turn_with_its_evidence(
+    collector: Collector, emet: list[dict[str, Any]]
+) -> None:
+    with running(collector, None, private=True) as run:
+        without = both_turns(run)
+    without_names, collector.names = collector.names, []
+    with running(collector, "after", private=True) as run:
+        with_emet = both_turns(run)
+        assert emet_sdk.flush(5)
+        assert isinstance(trace.get_tracer_provider(), trace.ProxyTracerProvider)
+    assert len(without) > 5
+    assert [span for span in with_emet if span["scope"] != "emet_sdk"] == without
+    [tool_span] = [span for span in with_emet if span["scope"] == "emet_sdk"]
+    assert (tool_span["parent"], tool_span["attributes"]) == ("POST /chat/{thread}", TOOL_SPAN_ATTRIBUTES)
+    assert tool_span["resource"] == without[0]["resource"]
+    assert sorted(collector.names) == sorted([*without_names, "execute_tool get_spend"])
+    chat, streamed = emet
+    assert [(span["kind"], span["name"]) for span in chat["spans"]] == [
+        ("model", "anthropic.messages.create"),
+        ("tool", "execute_tool get_spend"),
+        ("model", "anthropic.messages.create"),
+        ("turn", "emet.turn"),
+    ]
+    [tool] = by_kind(chat, "tool")
+    assert tool["payload"] == {"arguments": {"channel": "search"}, "result": json.dumps(ROWS)}
+    assert tool["tool_call_id"] == TOOL_USE[1]["id"]
+    assert by_kind(chat, "model")[1]["payload"]["output_messages"] == [
+        {"role": "assistant", "parts": [{"type": "text", "content": ANSWER_TEXT}]}
+    ]
+    assert [span["kind"] for span in streamed["spans"]] == ["model", "turn"]
 
 
 def test_a_streamed_turn_reaches_emet_with_its_answer_and_its_finish_reason(
