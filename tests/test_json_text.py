@@ -385,4 +385,11 @@ def test_tool_call_takes_a_value_nested_too_deeply(harness: Harness, monkeypatch
         call.result(structure(100_000, dict))
     [captured] = harness.turns
     payload = build_envelope(captured)["spans"][1]["payload"]
-    assert payload == {"arguments": NESTED_TOO_DEEP, "result": NESTED_TOO_DEEP}
+    # Python 3.14 encodes this depth and older versions cannot: described either way
+    assert set(payload) == {"arguments", "result"}
+    assert payload["result"] == NESTED_TOO_DEEP
+    assert payload["arguments"] in (
+        NESTED_TOO_DEEP,
+        media_descriptor("application/json", _tool.as_text(structure(100_000))),
+    )
+    assert PHRASE not in json.dumps(payload)
