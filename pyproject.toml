@@ -91,7 +91,7 @@ select = ["E", "F", "W", "I", "B", "UP", "S", "BLE", "SIM", "RUF"]
 "cli/tests/**" = ["S101", "S603", "S607"]
 
 [tool.pyright]
-include = ["src", "tests", "cli/src", "cli/tests"]
+include = ["conftest.py", "src", "tests", "cli/src", "cli/tests"]
 pythonVersion = "3.10"
 typeCheckingMode = "strict"
 executionEnvironments = [
