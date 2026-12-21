@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+
+- An app with no `TracerProvider` of its own now gets one from Emet when the first `turn()` opens, not inside `configure()`. Until then the global provider is OpenTelemetry's proxy: it has no `add_span_processor`, and a span started before the first `turn()` is not recorded. That first turn is still sent whole. If your code relied on the provider `configure()` used to create, such as `trace.get_tracer_provider().add_span_processor(...)` after it, set your own `TracerProvider` before `configure()`.
+
 ### Fixed
 
 - Cache writes reach Emet. The SDK reads `gen_ai.usage.cache_write.input_tokens`, the name the Anthropic SDK and the current conventions use, then the older `gen_ai.usage.cache_creation.input_tokens` and the names OpenLLMetry and Pydantic AI used before, and reads cache reads the same way. A count recorded under several names is sent once. Before, a Claude call's cache writes were left out and priced as plain input.
@@ -19,6 +23,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - A tool result recorded as Anthropic's list of text blocks keeps the blocks' `type` and `text` keys when its text is masked, and `fields` naming `text` masks that text. A message whose `content` is a provider's list of typed blocks keeps the block types, their keys and the tool ids the same way, for the block types the README lists and the objects inside them. A block of another type is still masked as your data.
 - Values nested in tuples, as OpenTelemetry 1.45 and later hand them over, are masked like lists. They were sent unmasked.
 - Message content recorded as nested structured values (google-genai and other OpenTelemetry GenAI instrumentations) is read like its JSON string form, so the answer text and the final output are no longer lost.
+- `configure()` called before the app sets its `TracerProvider` no longer takes the provider's place. It used to create one at once, so OpenTelemetry ignored the app's own and the app's other exporters received nothing. Emet now joins the provider the app has set by the first `turn()`, and creates one only when there is still none then. A process forked during that first turn still runs its own turns.
 
 ## [0.2.0] - 2026-12-18
 

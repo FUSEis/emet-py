@@ -159,9 +159,46 @@ To read a report later, from a job or another request, store the `trace` of the 
 
 [`emet-cli`](https://github.com/FUSEis/emet-py/blob/main/cli/README.md) can do this setup with your coding agent, and tells you whether a turn reached Emet whole.
 
+### Claude on Vertex AI, with one OpenTelemetry pipeline
+
+The Anthropic SDK writes a span for each request on its own, so there is nothing to add to your Claude calls. Your app keeps one tracing pipeline: its exporters, such as an OTLP backend, and Emet receive the same spans, plus one `execute_tool` span for each `tool_call()` you add. [examples/fastapi-claude-vertex](https://github.com/FUSEis/emet-py/tree/main/examples/fastapi-claude-vertex) runs this offline.
+
+```python
+import emet_sdk
+from anthropic.lib.vertex import AsyncAnthropicVertex
+from opentelemetry import trace
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.sdk.trace.sampling import ALWAYS_ON, ParentBased
+
+# 1. Your own provider and exporters
+provider = TracerProvider(sampler=ParentBased(ALWAYS_ON))
+provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))  # reads OTEL_EXPORTER_OTLP_ENDPOINT
+trace.set_tracer_provider(provider)
+
+# 2. Emet joins that provider
+emet_sdk.configure(service_name="orchestrator")
+
+# 3. Claude records the content of each call; it uses the global provider
+claude = AsyncAnthropicVertex(
+    project_id="my-project", region="global", open_telemetry={"traces": {"content_mode": "content"}}
+)
+
+thread = claude.with_options(open_telemetry={**claude.open_telemetry, "conversation_id": thread_id})
+```
+
+- **Set up the provider first, then `configure()`.** OpenTelemetry keeps the first provider set and only logs a warning for a later one. `configure()` adds Emet to your provider, and does not claim the global slot, so your exporters keep working. If your app sets its provider after the first `turn()`, Emet has already created one and yours is ignored.
+- **Keep every agent trace sampled.** The default sampler, `ParentBased(ALWAYS_ON)`, samples every new trace. A ratio sampler such as `traceidratio` drops whole turns for every exporter, Emet included, and so does a caller's `traceparent` that is marked not sampled. A turn with no spans is skipped as `no_spans`.
+- **Set `content_mode` to `"content"` in code.** The default, `metadata_only`, leaves the prompt and the answer out of the spans, so Emet has nothing to check. Passing any `open_telemetry` option makes the client ignore every `ANTHROPIC_OPEN_TELEMETRY*` environment variable, so put the whole setting in the option. The Anthropic client and `tool_call()` both use the global provider unless you pass `tracer_provider`; leave it out, so they stay on the provider Emet joined.
+- **Trace each call once.** If a library such as OpenLLMetry or the OpenTelemetry GenAI instrumentation also traces the Anthropic SDK, each call becomes two spans and your backend counts its tokens twice. Turn one off: `open_telemetry=False` on the client, or `OTEL_PYTHON_DISABLED_INSTRUMENTATIONS=anthropic` for the instrumentation. Emet reads the SDK's span, so keep that one.
+- **Group calls with `conversation_id`.** It lands in `gen_ai.conversation.id` for your other tools, in both content modes, so never put personal data in it. `with_options()` replaces the whole option, so spread `client.open_telemetry` as above. Emet takes its conversation from `turn()`.
+- **Wrap your own tools in `tool_call()`.** The Anthropic SDK records a tool span only for `client.beta.messages.tool_runner`. A tool you run in your own loop sends no result, and without a result Emet has no evidence. See the example's `/chat` route.
+- **Your other tools see the content unmasked.** Masking and the hashed system prompt apply to what Emet sends, not to the spans your other exporters receive. Mask there too, or leave `content_mode` off for them.
+
 ## How it works
 
-- **Adds, never replaces.** `configure()` adds one span processor to your app's `TracerProvider`, and creates a provider only when the app has none. Logfire, Datadog or any other exporter keeps receiving the same spans, with the same sampling.
+- **Adds, never replaces.** `configure()` adds one span processor to your app's `TracerProvider`. Called before your app has set one, it joins the provider your app has set by the first `turn()`, and creates one only when there is still none then; until that turn there is no provider, so a span started earlier is not recorded. Logfire, Datadog or any other exporter keeps receiving the same spans, with the same sampling.
 - **Opt in per turn.** Only spans that start inside `turn()` are sent. Other agents, HTTP calls and database queries are not.
 - **Nothing written onto your spans.** The tenant, conversation and user stay inside the SDK. They never reach your other exporters, and never travel to downstream services as baggage.
 - **Never in your way.** Turns are built and sent on a background thread, and nothing that goes wrong while tracing or sending raises into your app.
