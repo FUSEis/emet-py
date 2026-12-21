@@ -70,6 +70,7 @@ BLOCK_IDS: dict[str, tuple[str, ...]] = {
     "tool_use": ("id",),
     "tool_result": ("tool_use_id",),
 }
+TOOL_CALL_TYPES = ("function", "custom")
 BLOCK_KEYS = (
     *("text", "thinking", "source", "content", "name", "input", "media_type", "data", "url", "image_url"),
     *("cache_control", "citations"),
@@ -541,8 +542,29 @@ def _masked_message(message: dict[str, Any], scrub: Scrubber) -> dict[str, Any]:
         scrub,
         MESSAGE_KEYS,
         fixed=("role", "finish_reason", "tool_call_id"),
-        shaped={"parts": _masked_parts, "content": _masked_content},
+        shaped={
+            "parts": _masked_parts,
+            "content": _masked_content,
+            "tool_calls": _masked_tool_calls,
+            "function_call": _masked_function,
+        },
     )
+
+
+def _masked_tool_calls(calls: Any, scrub: Scrubber) -> Any:
+    """Tool calls in OpenAI's older message shape keep their keys and the ids their results pair on."""
+    return [_masked_tool_call(call, scrub) for call in calls] if isinstance(calls, list) else scrub(calls)
+
+
+def _masked_tool_call(call: Any, scrub: Scrubber) -> Any:
+    if not isinstance(call, dict):
+        return scrub(call)
+    fixed = ("id", "type") if call.get("type") in TOOL_CALL_TYPES else ("id",)
+    return _masked(call, scrub, TOOL_CALL_TYPES, fixed=fixed, shaped=dict.fromkeys(TOOL_CALL_TYPES, _masked_function))
+
+
+def _masked_function(function: Any, scrub: Scrubber) -> Any:
+    return _masked(function, scrub, ("name", "arguments", "input")) if isinstance(function, dict) else scrub(function)
 
 
 def _masked_parts(parts: Any, scrub: Scrubber) -> Any:

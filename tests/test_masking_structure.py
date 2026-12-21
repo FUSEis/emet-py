@@ -415,3 +415,40 @@ def test_only_the_hash_the_sdk_wrote_is_exempt_from_the_rules() -> None:
     assert sent["type"] == "prompt_hash"
     assert "acme" not in json.dumps(sent) and secret not in json.dumps(sent) and "123" not in json.dumps(sent)
     assert payload["system_instructions"] == chat([], None)["system_instructions"]
+
+
+def legacy_call(call_id: str) -> dict[str, Any]:
+    return {"id": call_id, "type": "function", "function": {"name": "get_spend", "arguments": '{"client": "Acme"}'}}
+
+
+@pytest.mark.parametrize(
+    "rules",
+    [
+        {"fields": ["id", "type"]},
+        {"patterns": {"cid": r"call_\d"}},
+        {"terms": {"c": ["call"], "f": ["function"], "n": ["name"], "g": ["arguments"]}},
+    ],
+)
+def test_legacy_tool_calls_keep_their_ids_and_keys(rules: dict[str, Any]) -> None:
+    function = {"name": "get_spend", "arguments": '{"client": "Acme"}'}
+    message = {
+        "role": "assistant",
+        "tool_calls": [legacy_call("call_1"), legacy_call("call_2")],
+        "function_call": function,
+    }
+    merged: dict[str, Any] = {**rules, "terms": {**rules.get("terms", {}), "a": ["Acme"]}}
+    redaction = Redaction(key=KEY, **merged)
+    [sent] = chat([message], redaction)["input_messages"]
+    assert [(c["id"], c["type"], sorted(c["function"])) for c in sent["tool_calls"]] == [
+        ("call_1", "function", ["arguments", "name"]),
+        ("call_2", "function", ["arguments", "name"]),
+    ]
+    assert sorted(sent["function_call"]) == ["arguments", "name"]
+    assert sent["function_call"]["name"] == "get_spend"
+    assert "Acme" not in json.dumps(sent)
+
+
+def test_a_legacy_tool_call_type_the_app_made_up_is_masked() -> None:
+    message = {"role": "assistant", "tool_calls": [{**legacy_call("call_1"), "type": "Acme"}]}
+    [sent] = chat([message], Redaction(terms={"a": ["Acme"]}, key=KEY))["input_messages"]
+    assert "Acme" not in json.dumps(sent) and sent["tool_calls"][0]["id"] == "call_1"
