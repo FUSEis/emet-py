@@ -125,6 +125,33 @@ def usage_of(**attributes: Any) -> dict[str, int]:
         ),
         pytest.param(
             {
+                "gen_ai.provider.name": "anthropic",
+                "gen_ai.usage.input_tokens": 150,
+                "gen_ai.usage.cache_read.input_tokens": 100,
+            },
+            {"input_tokens": 50, "cache_read_tokens": 100},
+            id="anthropic-input-at-least-its-cache-is-read-as-holding-it",
+        ),
+        pytest.param(
+            {
+                "gen_ai.provider.name": "anthropic",
+                "gen_ai.usage.input_tokens": 100,
+                "gen_ai.usage.cache_read.input_tokens": 100,
+            },
+            {"input_tokens": 0, "cache_read_tokens": 100},
+            id="anthropic-input-equal-to-its-cache-is-read-as-holding-it",
+        ),
+        pytest.param(
+            {
+                "gen_ai.provider.name": "anthropic",
+                "gen_ai.usage.input_tokens": 250,
+                "gen_ai.usage.cache_read.input_tokens": 100,
+            },
+            {"input_tokens": 150, "cache_read_tokens": 100},
+            id="anthropic-hand-written-span-that-counts-cache-in-input",
+        ),
+        pytest.param(
+            {
                 "gen_ai.provider.name": "gcp.vertex_ai",
                 "gen_ai.usage.input_tokens": 7,
                 "gen_ai.usage.cache_read.input_tokens": 11041,
