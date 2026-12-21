@@ -89,12 +89,14 @@ def nests_deeper(text: str, limit: int) -> bool:
     return False
 
 
-def load_json(text: str, limit: int = JSON_DEPTH_MAX) -> Any:
+def load_json(
+    text: str, limit: int = JSON_DEPTH_MAX, pairs: Callable[[list[tuple[str, Any]]], Any] | None = None
+) -> Any:
     """Decodes JSON text. Raises NestedTooDeep, a ValueError, for text nested past limit levels."""
     if nests_deeper(text, limit):
         raise NestedTooDeep
     try:
-        return json.loads(text)
+        return json.loads(text, object_pairs_hook=pairs)
     except RecursionError:
         raise NestedTooDeep from None
 
@@ -189,7 +191,7 @@ class Scrubber:
             return [self(item, depth + 1) for item in value]  # pyright: ignore[reportUnknownVariableType]
         if isinstance(value, str):
             try:
-                decoded = _json_container(value, min(JSON_DEPTH_MAX, SCRUB_DEPTH_MAX - depth))
+                decoded, repeated = _json_container(value, min(JSON_DEPTH_MAX, SCRUB_DEPTH_MAX - depth))
             except NestedTooDeep:
                 # Key rules cannot be applied inside text that is not decoded
                 self._keyed += 1
@@ -197,6 +199,10 @@ class Scrubber:
             if decoded is not None:
                 redactions, keyed = self.redactions, self._keyed
                 masked = self(decoded, depth)
+                if repeated:
+                    # Only the last value of a repeated key was checked, so the earlier ones are never sent
+                    self._keyed += 1
+                    return json.dumps(masked, ensure_ascii=False)
                 # Without a policy only a key rule or a secret behind an escape rewrites the text
                 if masked != decoded and (self.redaction is not None or self._keyed != keyed):
                     return json.dumps(masked, ensure_ascii=False)
@@ -220,7 +226,7 @@ class Scrubber:
     def _unescaped(self, written: str, depth: int, masked: Any, counted: int) -> str:
         """JSON text redacted as written, or re-encoded when its decoded strings still hold a secret."""
         try:
-            rest = _json_container(written, min(JSON_DEPTH_MAX, SCRUB_DEPTH_MAX - depth))
+            rest, _ = _json_container(written, min(JSON_DEPTH_MAX, SCRUB_DEPTH_MAX - depth))
         except NestedTooDeep:
             rest = None
         if rest is not None and Scrubber(self.secrets)(rest, depth) == walk(rest, clean_text):
@@ -238,18 +244,28 @@ class Scrubber:
 _PLACEHOLDERS = re.compile(r"\[REDACTED:[^\]]*\]|" + re.escape(PLACEHOLDER_PREFIX) + r"[0-9a-f]+")
 
 
-def _json_container(text: str, limit: int = JSON_DEPTH_MAX) -> Any:
-    """A JSON object, array or string held in text, or None. A string counts only when it holds an escape.
+def _json_container(text: str, limit: int = JSON_DEPTH_MAX) -> tuple[Any, bool]:
+    """A JSON object, array or string held in text, or None, and whether any object in it repeats a key.
 
-    Raises NestedTooDeep for an object or array nested past limit levels.
+    A string counts only when it holds an escape. Raises NestedTooDeep for an object or array nested past limit levels.
     """
     stripped = text.lstrip()
     if not stripped.startswith(("{", "[", '"')) or (stripped.startswith('"') and "\\" not in text):
-        return None
+        return None, False
+    repeated = False
+
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal repeated
+        members = dict(items)
+        repeated = repeated or len(members) != len(items)
+        return members
+
     try:
-        decoded: Any = load_json(text, limit)
+        decoded: Any = load_json(text, limit, pairs)
     except NestedTooDeep:
         raise
     except ValueError:
-        return None
-    return decoded if isinstance(decoded, dict | list | str) else None  # pyright: ignore[reportUnknownVariableType]
+        return None, False
+    if not isinstance(decoded, dict | list | str):
+        return None, False
+    return decoded, repeated  # pyright: ignore[reportUnknownVariableType]

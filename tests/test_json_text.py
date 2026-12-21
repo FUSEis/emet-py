@@ -210,6 +210,69 @@ def test_without_a_policy_json_text_with_escapes_that_hide_nothing_stays_as_writ
     assert redactions(envelope) == 1
 
 
+EARLIER = "hunter2pw"
+REPEATED = {
+    "empty string last": ('{"password": "hunter2pw", "password": ""}', {"password": ""}),
+    "null last": ('{"password":"hunter2pw","password":null}', {"password": None}),
+    "list last": ('{"password":"hunter2pw","password":[]}', {"password": []}),
+    "three values": ('{"token":"hunter2pw","token":"x","token":false}', {"token": False}),
+    "a key no rule names": ('{"note":"hunter2pw","note":""}', {"note": ""}),
+    "inside lists": ('[[{"rows":[{"password":"hunter2pw","password":""}]}]]', [[{"rows": [{"password": ""}]}]]),
+    "a pattern in the earlier value": (
+        '{"dsn":"postgres://app:hunter2pw@db.internal/x","dsn":""}',
+        {"dsn": ""},
+    ),
+    "a pattern elsewhere": (
+        '[{"note":"use KEY"},{"password":"hunter2pw","password":""}]'.replace("KEY", "sk-ant-" + "ab12" * 6),
+        [{"note": "use [REDACTED:anthropic_key]"}, {"password": ""}],
+    ),
+}
+
+
+def sent_text(text: str, redaction: Redaction | None) -> list[str]:
+    """The text as Emet receives it in a tool result and in a message, after checking the secret is in neither."""
+    out: list[str] = []
+    messages = [{"role": "user", "parts": [{"type": "text", "content": text}]}]
+    for sender in (tool(**{"gen_ai.tool.call.result": f"[{text}]"}), chat(messages)):
+        envelope = build_envelope(turn_of(AGENT, sender), (), redaction)
+        assert EARLIER not in json.dumps(envelope)
+        payload = envelope["spans"][1]["payload"]
+        out.append(payload["result"] if "result" in payload else payload["input_messages"][0]["parts"][0]["content"])
+    return out
+
+
+@pytest.mark.parametrize("redaction", POLICIES, ids=["no policy", "policy"])
+@pytest.mark.parametrize("case", list(REPEATED))
+def test_json_text_that_repeats_a_key_is_sent_as_its_last_value(case: str, redaction: Redaction | None) -> None:
+    text, expected = REPEATED[case]
+    in_result, in_message = sent_text(text, redaction)
+    assert in_result == json.dumps([expected])
+    assert in_message == json.dumps(expected)
+
+
+@pytest.mark.parametrize("redaction", POLICIES, ids=["no policy", "policy"])
+def test_a_repeated_key_in_json_text_held_in_json_text_is_sent_as_its_last_value(redaction: Redaction | None) -> None:
+    inner = '{"password":"hunter2pw","password":""}'
+    for text, layers in ((json.dumps({"rows": inner, "spend": 0.5}), 1), (json.dumps(json.dumps(inner)), 2)):
+        for sent in sent_text(text, redaction):
+            value = json.loads(sent)
+            value = value[0] if isinstance(value, list) else value
+            if layers == 1:
+                assert value["spend"] == 0.5
+                value = value["rows"]
+            else:
+                value = json.loads(value)
+            assert value == '{"password": ""}'
+
+
+@pytest.mark.parametrize("redaction", POLICIES, ids=["no policy", "policy"])
+def test_a_repeated_key_whose_last_value_is_a_credential_is_counted_once(redaction: Redaction | None) -> None:
+    text = '[{"password":"","password":"hunter2pw"}]'
+    envelope = build_envelope(turn_of(AGENT, tool(**{"gen_ai.tool.call.result": text})), (), redaction)
+    assert envelope["spans"][1]["payload"]["result"] == '[{"password": "[REDACTED:secret_field]"}]'
+    assert redactions(envelope) == 1
+
+
 # Nesting
 
 
