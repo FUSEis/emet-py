@@ -350,3 +350,19 @@ def test_nested_tuples_are_masked_like_lists() -> None:
     envelope = build_envelope(turn_of(*spans), (), Redaction(terms={"acme": ["Acme"]}, key=KEY))
     assert "Acme" not in json.dumps(envelope)
     assert envelope["spans"][0]["attributes"]["emet.masking"]["counts"] == {"term": 3}
+
+
+def chat(inputs: list[Any], redaction: Redaction | None) -> dict[str, Any]:
+    spans = (span(1, None, "invoke_agent", op("invoke_agent")), model(2, "msg_1", "end_turn", inputs, [], at=1))
+    return build_envelope(turn_of(*spans), (), redaction)["spans"][1]["payload"]
+
+
+def test_only_the_hash_the_sdk_wrote_is_exempt_from_the_rules() -> None:
+    secret = "sk-ant-" + "a" * 40
+    part = {"type": "prompt_hash", "name": "acme", "content": f"acme {secret} 123", "extra": "acme"}
+    redaction = Redaction(terms={"Acme": ["acme"]}, patterns={"digits": r"\d+"}, key=KEY)
+    payload = chat([{"role": "user", "parts": [part]}], redaction)
+    [sent] = payload["input_messages"][0]["parts"]
+    assert sent["type"] == "prompt_hash"
+    assert "acme" not in json.dumps(sent) and secret not in json.dumps(sent) and "123" not in json.dumps(sent)
+    assert payload["system_instructions"] == chat([], None)["system_instructions"]

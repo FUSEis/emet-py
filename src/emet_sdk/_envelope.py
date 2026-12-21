@@ -488,7 +488,8 @@ def _masked_payload(payload: dict[str, Any], scrub: Scrubber) -> dict[str, Any]:
         if key in ("input_messages", "output_messages"):
             out[key] = [_masked_message(message, scrub) for message in value]
         elif key == "system_instructions":
-            out[key] = _masked_parts(value, scrub)
+            # The SDK's own digest, never the app's text
+            out[key] = value
         elif key == "tool_definitions":
             out[key] = [_masked(definition, scrub, DEFINITION_KEYS, fixed=("type",)) for definition in value]
         elif key in ("documents", "records"):
@@ -537,8 +538,6 @@ def _masked_parts(parts: Any, scrub: Scrubber) -> Any:
 def _masked_part(part: Any, scrub: Scrubber) -> Any:
     if not isinstance(part, dict):
         return scrub(part)
-    if part.get("type") == "prompt_hash":
-        return part
     return _masked(part, scrub, PART_KEYS, fixed=("type", "id"), shaped={"response": _masked_response})
 
 
