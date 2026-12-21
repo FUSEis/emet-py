@@ -580,3 +580,17 @@ def test_tool_call_takes_a_value_nested_too_deeply(harness: Harness, monkeypatch
         media_descriptor("application/json", _tool.as_text(structure(100_000))),
     )
     assert PHRASE not in json.dumps(payload)
+
+
+@pytest.mark.parametrize("redaction", POLICIES, ids=["no policy", "policy"])
+def test_json_text_under_nested_content_blocks_shares_the_depth_allowance(redaction: Redaction | None) -> None:
+    text = nested(JSON_DEPTH_MAX)
+    block: dict[str, Any] = {"type": "tool_use", "id": "c0", "name": "lookup", "input": {"rows": text}}
+    for _ in range(97):
+        block = {"type": "tool_result", "tool_use_id": "c1", "content": [block]}
+    model = op("chat", **{"gen_ai.input.messages": json.dumps([{"role": "user", "content": [block]}])})
+    envelope = build_envelope(turn_of(AGENT, span(2, 1, "chat", model)), (), redaction)
+    sent = json.dumps(envelope["spans"][1]["payload"])
+    # The blocks used 194 of the 208 levels, so the text inside is described, not decoded
+    assert json.dumps(media_descriptor("application/json", text)) in sent
+    assert PHRASE not in sent and text[:300] not in sent

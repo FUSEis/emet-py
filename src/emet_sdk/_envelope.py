@@ -22,6 +22,7 @@ from emet_sdk._processor import CapturedTurn
 from emet_sdk._redact import (
     JSON_DEPTH_MAX,
     NESTED_TOO_DEEP,
+    SCRUB_DEPTH_MAX,
     Scrubber,
     clean_text,
     load_json,
@@ -658,15 +659,23 @@ def _masked_content(value: Any, scrub: Scrubber) -> Any:
 
 def _masked_block(block: Any, scrub: Scrubber, inner: bool = False) -> Any:
     """Masks a provider's block. An object inside one may carry no type; any other object is the app's data."""
-    if inner and isinstance(block, list):
-        return [_masked_block(item, scrub, inner=True) for item in block]
-    if not isinstance(block, dict):
+    if not isinstance(block, dict | list):
         return scrub(block)
-    kind = block.get("type")
-    if not (isinstance(kind, str) and kind in BLOCK_TYPES) and not (inner and "type" not in block):
+    if scrub.outer >= SCRUB_DEPTH_MAX:
+        return NESTED_TOO_DEEP
+    kind = block.get("type") if isinstance(block, dict) else None
+    known = isinstance(kind, str) and kind in BLOCK_TYPES
+    if not (inner and isinstance(block, list)) and not known and not (inner and "type" not in block):
         return scrub(block)
-    ids = BLOCK_IDS.get(kind, ()) if isinstance(kind, str) else ()
-    return _masked(block, scrub, BLOCK_KEYS, fixed=("type", *ids), shaped=_BLOCK_SHAPES)
+    # The levels walked here count against the same allowance as the ones Scrubber walks
+    scrub.outer += 1
+    try:
+        if isinstance(block, list):
+            return [_masked_block(item, scrub, inner=True) for item in block]
+        ids = BLOCK_IDS.get(kind, ()) if isinstance(kind, str) else ()
+        return _masked(block, scrub, BLOCK_KEYS, fixed=("type", *ids), shaped=_BLOCK_SHAPES)
+    finally:
+        scrub.outer -= 1
 
 
 def _masked_inner(value: Any, scrub: Scrubber) -> Any:
