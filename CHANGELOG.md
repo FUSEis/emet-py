@@ -7,7 +7,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Fixed
 
 - Masking rules run only on what the app supplied, never on the envelope's own field names and fixed values. A `terms` entry such as "Content" or "Text", or a loose pattern such as `[a-z]+_[a-z]+`, used to rename `output_messages`, `content` or a part's `type`, and the turn silently lost its final answer. Roles, part types, finish reasons, the operation, the provider, the prompt hash, and the tool call and response ids, including a tool message's own `tool_call_id`, are now sent as recorded, so two calls never merge into one id. The keys of your own JSON, such as a client name used as a key in a tool result, are still masked, and `fields` still replaces the value under a key it names. The counts in `emet.masking` cover the app's values only.
-- A tool result recorded as Anthropic's list of text blocks keeps the blocks' `type` and `text` keys when its text is masked.
+- A tool result recorded as Anthropic's list of text blocks keeps the blocks' `type` and `text` keys when its text is masked, and `fields` naming `text` masks that text. A message whose `content` is a provider's list of typed blocks keeps the block types, their keys and the tool ids the same way.
 - Values nested in tuples, as OpenTelemetry 1.45 and later hand them over, are masked like lists. They were sent unmasked.
 
 ## [0.2.0] - 2026-12-18

@@ -64,6 +64,16 @@ MESSAGE_KEYS = ("name", "content", "tool_calls", "function_call")
 PART_KEYS = ("content", "name", "arguments", "response", "mime_type", "modality", "file_id", "uri")
 DEFINITION_KEYS = ("name", "description", "parameters")
 ROW_KEYS = ("content", "id", "score")
+# Provider content blocks and their sources: the types whose keys and paired ids are the provider's own
+BLOCK_IDS: dict[str, tuple[str, ...]] = {
+    **dict.fromkeys(("text", "image", "document", "thinking", "image_url", "base64", "url"), ()),
+    "tool_use": ("id",),
+    "tool_result": ("tool_use_id",),
+}
+BLOCK_KEYS = (
+    *("text", "thinking", "source", "content", "name", "input", "media_type", "data", "url", "image_url"),
+    *("cache_control", "citations"),
+)
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -527,7 +537,11 @@ def _masked(
 
 def _masked_message(message: dict[str, Any], scrub: Scrubber) -> dict[str, Any]:
     return _masked(
-        message, scrub, MESSAGE_KEYS, fixed=("role", "finish_reason", "tool_call_id"), shaped={"parts": _masked_parts}
+        message,
+        scrub,
+        MESSAGE_KEYS,
+        fixed=("role", "finish_reason", "tool_call_id"),
+        shaped={"parts": _masked_parts, "content": _masked_content},
     )
 
 
@@ -541,15 +555,28 @@ def _masked_part(part: Any, scrub: Scrubber) -> Any:
     return _masked(part, scrub, PART_KEYS, fixed=("type", "id"), shaped={"response": _masked_response})
 
 
+def _masked_content(value: Any, scrub: Scrubber) -> Any:
+    """A message's content as a provider's list of typed blocks keeps the blocks' own keys, types and paired ids."""
+    return [_masked_block(block, scrub, paired=True) for block in value] if isinstance(value, list) else scrub(value)
+
+
+def _masked_block(block: Any, scrub: Scrubber, paired: bool = False) -> Any:
+    kind = block.get("type") if isinstance(block, dict) else None
+    if not isinstance(kind, str) or kind not in BLOCK_IDS:
+        return scrub(block)
+    nested = _masked_content if paired else _masked_block
+    ids = BLOCK_IDS[kind] if paired else ()
+    return _masked(block, scrub, BLOCK_KEYS, fixed=("type", *ids), shaped={"source": _masked_block, "content": nested})
+
+
 def _masked_response(value: Any, scrub: Scrubber) -> Any:
     """A tool result as Anthropic's list of text blocks keeps the blocks' own type and text keys."""
     blocks = _decode(value) if isinstance(value, str) and scrub.redaction is not None else None
     if not isinstance(blocks, list) or not all(
-        isinstance(b, dict) and b.keys() == {"type", "text"} and b["type"] == "text" and isinstance(b["text"], str)
-        for b in blocks
+        isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str) for b in blocks
     ):
         return scrub(value)
-    masked = [{"type": "text", "text": scrub(block["text"])} for block in blocks]
+    masked = [_masked_block(block, scrub) for block in blocks]
     return value if masked == blocks else json.dumps(masked, ensure_ascii=False)
 
 

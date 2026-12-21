@@ -325,19 +325,73 @@ def test_a_key_the_app_wrote_is_still_masked() -> None:
     assert "acme" not in app_text(envelope).lower()
 
 
-def test_text_blocks_keep_their_shape_only_when_they_are_nothing_else() -> None:
+def chat(inputs: list[Any], redaction: Redaction | None) -> dict[str, Any]:
+    spans = (span(1, None, "invoke_agent", op("invoke_agent")), model(2, "msg_1", "end_turn", inputs, [], at=1))
+    return build_envelope(turn_of(*spans), (), redaction)["spans"][1]["payload"]
+
+
+def response(blocks: Any, redaction: Redaction) -> Any:
+    part = {"type": "tool_call_response", "id": "c1", "response": blocks}
+    sent = chat([{"role": "user", "parts": [part]}], redaction)["input_messages"][0]["parts"][0]["response"]
+    return json.loads(sent)
+
+
+def test_text_blocks_in_a_tool_result_keep_their_type_and_text_key() -> None:
     redaction = Redaction(terms={"text co": ["Text"], "type co": ["Type"]}, key=KEY)
     text, kind = redaction.placeholder("Text"), redaction.placeholder("Type")
+    assert response([{"type": "text", "text": "Text rows"}], redaction) == [{"type": "text", "text": f"{text} rows"}]
+    # A block's other keys are the app's data
+    blocks = [{"type": "text", "text": "x", "citations": None, "Text": "Text"}]
+    assert response(blocks, redaction) == [{"type": "text", "text": "x", "citations": None, text: text}]
+    # Rows of the app's own with a type of their own are its data, keys and all
+    assert response([{"type": "Text", "text": "x"}], redaction) == [{kind: text, text: "x"}]
 
-    def response(blocks: Any) -> Any:
-        inputs = [{"role": "user", "parts": [{"type": "tool_call_response", "id": "c1", "response": blocks}]}]
-        spans = (span(1, None, "invoke_agent", op("invoke_agent")), model(2, "msg_1", "end_turn", inputs, [], at=1))
-        envelope = build_envelope(turn_of(*spans), (), redaction)
-        return json.loads(envelope["spans"][1]["payload"]["input_messages"][0]["parts"][0]["response"])
 
-    assert response([{"type": "text", "text": "Text rows"}]) == [{"type": "text", "text": f"{text} rows"}]
-    # Rows of the app's own that happen to have a type are its data, keys and all
-    assert response([{"type": "text", "text": "x", "note": "Text"}]) == [{kind: text, text: "x", "note": text}]
+def test_a_field_named_text_masks_a_text_block_of_a_tool_result() -> None:
+    masked = [{"type": "text", "text": "[MASKED:text]"}]
+    assert response([{"type": "text", "text": "acme spend"}], Redaction(fields=["text"])) == masked
+    blocks = [{"type": "text", "text": "acme spend", "citations": None}]
+    assert response(blocks, Redaction(fields=["text"])) == [{**masked[0], "citations": None}]
+
+
+CONTENT = [
+    {"type": "text", "text": "hello Acme"},
+    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "Acme"}},
+    {"type": "tool_use", "id": "toolu_one", "name": "get_spend", "input": {"Acme": "Acme"}},
+    {"type": "tool_result", "tool_use_id": "toolu_one", "content": [{"type": "text", "text": "Acme rows"}]},
+]
+
+
+def shape(value: Any) -> Any:
+    """A value's keys, block types and paired ids, without the app's values."""
+    if isinstance(value, list):
+        return [shape(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
+    if not isinstance(value, dict):
+        return None
+    kept = ("type", "id", "tool_use_id")
+    return {k: v if k in kept else shape(v) for k, v in value.items() if k != "input"}  # pyright: ignore[reportUnknownVariableType]
+
+
+@pytest.mark.parametrize(
+    "rules",
+    [
+        {"terms": {"t": ["text"], "s": ["source"], "i": ["image"], "u": ["toolu", "tool", "use"], "a": ["Acme"]}},
+        {"fields": ["type", "id", "tool_use_id"], "terms": {"a": ["Acme"]}},
+        {"patterns": {"loose": r"[a-z]+_[a-z]+", "acme": "Acme"}},
+    ],
+)
+def test_typed_content_blocks_keep_their_types_keys_and_ids(rules: dict[str, Any]) -> None:
+    [sent] = chat([{"role": "user", "content": CONTENT}], Redaction(key=KEY, **rules))["input_messages"]
+    assert shape(sent["content"]) == shape(CONTENT)
+    assert "Acme" not in json.dumps(sent)
+
+
+def test_a_block_of_no_known_type_is_the_apps_data() -> None:
+    redaction = Redaction(terms={"a": ["Acme"]}, fields=["id"], key=KEY)
+    content = [{"type": "Acme", "text": "x"}, {"type": "text", "text": "x", "id": "Acme"}, "Acme"]
+    [sent] = chat([{"role": "user", "content": content}], redaction)["input_messages"]
+    assert "Acme" not in json.dumps(sent)
+    assert sent["content"][1] == {"type": "text", "text": "x", "id": "[MASKED:id]"}
 
 
 def test_nested_tuples_are_masked_like_lists() -> None:
@@ -350,11 +404,6 @@ def test_nested_tuples_are_masked_like_lists() -> None:
     envelope = build_envelope(turn_of(*spans), (), Redaction(terms={"acme": ["Acme"]}, key=KEY))
     assert "Acme" not in json.dumps(envelope)
     assert envelope["spans"][0]["attributes"]["emet.masking"]["counts"] == {"term": 3}
-
-
-def chat(inputs: list[Any], redaction: Redaction | None) -> dict[str, Any]:
-    spans = (span(1, None, "invoke_agent", op("invoke_agent")), model(2, "msg_1", "end_turn", inputs, [], at=1))
-    return build_envelope(turn_of(*spans), (), redaction)["spans"][1]["payload"]
 
 
 def test_only_the_hash_the_sdk_wrote_is_exempt_from_the_rules() -> None:
