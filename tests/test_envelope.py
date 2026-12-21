@@ -395,13 +395,18 @@ def test_plain_text_system_instructions_are_sent_with_their_hash() -> None:
 
 
 def test_the_system_prompt_text_is_masked_and_the_hash_is_of_the_original() -> None:
-    attrs = op("chat", **{"gen_ai.system_instructions": "Serve Acme Corp. Mail ops@acme.example."})
-    redaction = Redaction(terms={"Client_A": ["Acme Corp"]}, key="k" * 32, pii=["email"])
+    prompt = "Serve Acme Corp, account AC-4471. Mail ops@acme.example."
+    attrs = op("chat", **{"gen_ai.system_instructions": prompt})
+    patterns = {"account": r"AC-\d+", "hex": r"[0-9a-f]{64}"}
+    redaction = Redaction(terms={"Client_A": ["Acme Corp"]}, patterns=patterns, key="k" * 32, pii=["email"])
     envelope = build_envelope(turn_of(span(1, None, "chat", attrs)), (), redaction)
     assert envelope is not None
     text, digest = envelope["spans"][1]["payload"]["system_instructions"]
-    assert "Acme Corp" not in text["content"] and "ops@acme.example" not in text["content"]
-    assert digest["content"] == hashlib.sha256(b"Serve Acme Corp. Mail ops@acme.example.").hexdigest()
+    client = redaction.placeholder("Acme Corp")
+    assert text == {"type": "text", "content": f"Serve {client}, account [REDACTED:account]. Mail [REDACTED:email]."}
+    assert digest == {"type": "prompt_hash", "name": "sha256", "content": hashlib.sha256(prompt.encode()).hexdigest()}
+    counts = envelope["spans"][0]["attributes"]["emet.masking"]["counts"]
+    assert counts == {"account": 1, "email": 1, "term": 1}
 
 
 def test_masking_rules_never_touch_the_prompt_digest_or_part_keys() -> None:
