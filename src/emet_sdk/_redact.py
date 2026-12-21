@@ -58,6 +58,45 @@ SENSITIVE_KEY = re.compile(
 BASE64_RUN = re.compile(r"^(?=[^a-z]*[a-z])(?=[^A-Z]*[A-Z])(?=[^0-9]*[0-9])[A-Za-z0-9+/\r\n]{4096,}={0,2}\s*$")
 LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
+# JSON text nested deeper is never decoded: the decoder and every walk after it recurse once per level
+JSON_DEPTH_MAX = 200
+# The cap plus the levels the envelope puts around a value
+SCRUB_DEPTH_MAX = JSON_DEPTH_MAX + 8
+NESTED_TOO_DEEP = "[application/json not sent: nested too deeply]"
+_JSON_NESTING = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"?|[\[\]{}]', re.DOTALL)
+
+
+class NestedTooDeep(ValueError):
+    """The text is JSON nested past the cap, so it was not decoded."""
+
+
+def nests_deeper(text: str, limit: int) -> bool:
+    """Whether the JSON value that text opens with nests past limit levels, counted without decoding it."""
+    if text.count("[") + text.count("{") <= limit:
+        return False
+    depth = 0
+    for token in _JSON_NESTING.finditer(text):
+        kind = token.group()[0]
+        if kind in "[{":
+            depth += 1
+            if depth > limit:
+                return True
+        else:
+            depth -= kind != '"'
+            if depth <= 0:
+                return False
+    return False
+
+
+def load_json(text: str, limit: int = JSON_DEPTH_MAX) -> Any:
+    """Decodes JSON text. Raises NestedTooDeep, a ValueError, for text nested past limit levels."""
+    if nests_deeper(text, limit):
+        raise NestedTooDeep
+    try:
+        return json.loads(text)
+    except RecursionError:
+        raise NestedTooDeep from None
+
 
 def redact(text: str, secrets: tuple[str, ...] = ()) -> tuple[str, int]:
     """Returns the text with secrets replaced by [REDACTED:kind], and how many were replaced."""
@@ -129,7 +168,9 @@ class Scrubber:
             self.redactions += sum(self.counts.values()) - before
         return text
 
-    def __call__(self, value: Any) -> Any:
+    def __call__(self, value: Any, depth: int = 0) -> Any:
+        if isinstance(value, dict | list) and depth >= SCRUB_DEPTH_MAX:
+            return NESTED_TOO_DEEP
         if isinstance(value, dict):
             out: dict[Any, Any] = {}
             for key, item in value.items():  # pyright: ignore[reportUnknownVariableType]
@@ -141,15 +182,20 @@ class Scrubber:
                     self._count("secret_field")
                     out[self.text(key)] = "[REDACTED:secret_field]"
                 else:
-                    out[self.text(key) if isinstance(key, str) else key] = self(item)
+                    out[self.text(key) if isinstance(key, str) else key] = self(item, depth + 1)
             return out
         if isinstance(value, list):
-            return [self(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
+            return [self(item, depth + 1) for item in value]  # pyright: ignore[reportUnknownVariableType]
         if isinstance(value, str):
-            decoded = _json_container(value)
+            try:
+                decoded = _json_container(value, min(JSON_DEPTH_MAX, SCRUB_DEPTH_MAX - depth))
+            except NestedTooDeep:
+                # Key rules cannot be applied inside text that is not decoded
+                self._keyed += 1
+                return media_descriptor("application/json", value)
             if decoded is not None:
                 redactions, keyed = self.redactions, self._keyed
-                masked = self(decoded)
+                masked = self(decoded, depth)
                 # Without a policy only a key rule rewrites the text: patterns redact it as written
                 if masked != decoded and (self.redaction is not None or self._keyed != keyed):
                     return json.dumps(masked, ensure_ascii=False)
@@ -177,13 +223,18 @@ class Scrubber:
 _PLACEHOLDERS = re.compile(r"\[REDACTED:[^\]]*\]|" + re.escape(PLACEHOLDER_PREFIX) + r"[0-9a-f]+")
 
 
-def _json_container(text: str) -> Any:
-    """A JSON object, array or string held in text, or None. A string counts only when it holds an escape."""
+def _json_container(text: str, limit: int = JSON_DEPTH_MAX) -> Any:
+    """A JSON object, array or string held in text, or None. A string counts only when it holds an escape.
+
+    Raises NestedTooDeep for an object or array nested past limit levels.
+    """
     stripped = text.lstrip()
     if not stripped.startswith(("{", "[", '"')) or (stripped.startswith('"') and "\\" not in text):
         return None
     try:
-        decoded: Any = json.loads(text)
+        decoded: Any = load_json(text, limit)
+    except NestedTooDeep:
+        raise
     except ValueError:
         return None
     return decoded if isinstance(decoded, dict | list | str) else None  # pyright: ignore[reportUnknownVariableType]
