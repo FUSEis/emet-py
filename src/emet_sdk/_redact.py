@@ -197,11 +197,14 @@ class Scrubber:
             if decoded is not None:
                 redactions, keyed = self.redactions, self._keyed
                 masked = self(decoded, depth)
-                # Without a policy only a key rule rewrites the text: patterns redact it as written
+                # Without a policy only a key rule or a secret behind an escape rewrites the text
                 if masked != decoded and (self.redaction is not None or self._keyed != keyed):
                     return json.dumps(masked, ensure_ascii=False)
                 if self.redaction is None:
+                    found = self.redactions - redactions
                     self.redactions = redactions
+                    written = walk(value, self.text)
+                    return self._unescaped(written, depth, masked, redactions + found) if found else written
         number = isinstance(value, int) and not isinstance(value, bool)
         if self.redaction is not None and (number or (isinstance(value, float) and math.isfinite(value))):
             digits = str(value)
@@ -213,6 +216,17 @@ class Scrubber:
                 self.redactions += 1
                 return masked
         return walk(value, self.text)
+
+    def _unescaped(self, written: str, depth: int, masked: Any, counted: int) -> str:
+        """JSON text redacted as written, or re-encoded when its decoded strings still hold a secret."""
+        try:
+            rest = _json_container(written, min(JSON_DEPTH_MAX, SCRUB_DEPTH_MAX - depth))
+        except NestedTooDeep:
+            rest = None
+        if rest is not None and Scrubber(self.secrets)(rest, depth) == walk(rest, clean_text):
+            return written
+        self.redactions = counted
+        return json.dumps(masked, ensure_ascii=False)
 
     def _count(self, name: str) -> None:
         self.redactions += 1

@@ -116,12 +116,97 @@ def test_a_secret_pattern_inside_json_text_is_counted_once() -> None:
 
 
 def test_without_a_policy_a_secret_pattern_alone_leaves_the_json_text_as_written() -> None:
-    key = "sk-ant-" + "ab12" * 6
-    result = '[{"note":"use KEY","spend":0.10,"gap":NaN}]'.replace("KEY", key)
+    result = '[{"note":"use KEY","spend":0.10,"gap":NaN}]'.replace("KEY", ANTHROPIC_KEY)
     envelope = build_envelope(turn_of(AGENT, tool(**{"gen_ai.tool.call.result": result})))
     assert (
         envelope["spans"][1]["payload"]["result"] == '[{"note":"use [REDACTED:anthropic_key]","spend":0.10,"gap":NaN}]'
     )
+    assert redactions(envelope) == 1
+
+
+ANTHROPIC_KEY = "sk-ant-" + "ab12" * 6
+ESCAPED = {
+    "escaped slashes in a url": (
+        '[{"dsn":"postgres:\\/\\/app:hunter2pw@db.internal\\/spend"}]',
+        "hunter2pw",
+        [{"dsn": "postgres://app:[REDACTED:url_password]@db.internal/spend"}],
+    ),
+    "escaped quotes round an assignment": (
+        '[{"cmd":"export API_KEY=\\"abc123456789def\\""}]',
+        "abc123456789def",
+        [{"cmd": 'export API_KEY="[REDACTED:secret_assignment]"'}],
+    ),
+    "unicode escape inside a key": (
+        '[{"note":"use sk-ant-\\u0061' + ANTHROPIC_KEY[8:] + '"}]',
+        ANTHROPIC_KEY[8:],
+        [{"note": "use [REDACTED:anthropic_key]"}],
+    ),
+    "json string": (
+        '"postgres:\\/\\/app:hunter2pw@db.internal"',
+        "hunter2pw",
+        "postgres://app:[REDACTED:url_password]@db.internal",
+    ),
+}
+
+
+@pytest.mark.parametrize("redaction", POLICIES, ids=["no policy", "policy"])
+@pytest.mark.parametrize("case", list(ESCAPED))
+def test_a_json_escape_does_not_hide_a_secret_pattern(case: str, redaction: Redaction | None) -> None:
+    result, secret, expected = ESCAPED[case]
+    messages = [{"role": "user", "parts": [{"type": "text", "content": result}]}]
+    for sender in (tool(**{"gen_ai.tool.call.result": result}), chat(messages)):
+        envelope = build_envelope(turn_of(AGENT, sender), (), redaction)
+        payload = envelope["spans"][1]["payload"]
+        sent = payload["result"] if "result" in payload else payload["input_messages"][0]["parts"][0]["content"]
+        assert secret not in json.dumps(envelope)
+        assert json.loads(sent) == expected
+        assert redactions(envelope) == 1
+
+
+def test_a_json_escape_does_not_hide_a_secret_pattern_in_json_text_inside_json_text() -> None:
+    inner = '{"dsn":"postgres:\\/\\/app:hunter2pw@db.internal"}'
+    result = json.dumps([{"rows": inner, "spend": 0.5}])
+    envelope = build_envelope(turn_of(AGENT, tool(**{"gen_ai.tool.call.result": result})))
+    [sent] = json.loads(envelope["spans"][1]["payload"]["result"])
+    assert json.loads(sent["rows"]) == {"dsn": "postgres://app:[REDACTED:url_password]@db.internal"}
+    assert sent["spend"] == 0.5
+    assert redactions(envelope) == 1
+
+
+def test_a_hidden_secret_next_to_one_in_plain_sight_is_counted_once_each() -> None:
+    result = '[{"note":"use KEY","dsn":"postgres:\\/\\/app:hunter2pw@db.internal"}]'.replace("KEY", ANTHROPIC_KEY)
+    envelope = build_envelope(turn_of(AGENT, tool(**{"gen_ai.tool.call.result": result})))
+    assert json.loads(envelope["spans"][1]["payload"]["result"]) == [
+        {"note": "use [REDACTED:anthropic_key]", "dsn": "postgres://app:[REDACTED:url_password]@db.internal"}
+    ]
+    assert redactions(envelope) == 2
+
+
+def test_the_configured_key_behind_a_json_escape_is_redacted() -> None:
+    key = "abcd1234." + "x" * 31
+    result = json.dumps([{"path": f"/keys/{key}"}]).replace("/", "\\/").replace("abcd1234", "\\u0061bcd1234")
+    assert key not in result
+    envelope = build_envelope(turn_of(AGENT, tool(**{"gen_ai.tool.call.result": result})), (key,))
+    assert json.loads(envelope["spans"][1]["payload"]["result"]) == [{"path": "/keys/[REDACTED:emet_key]"}]
+    assert redactions(envelope) == 1
+
+
+@pytest.mark.parametrize(
+    ("result", "sent"),
+    [
+        (
+            '[ {"env":"A=1\\nDB=postgres://app:hunter2pw@db.internal:5432/spend",\t"spend":0.10} ]',
+            '[ {"env":"A=1\\nDB=postgres://app:[REDACTED:url_password]@db.internal:5432/spend",\t"spend":0.10} ]',
+        ),
+        (
+            '[{"caf\\u00e9":"use KEY \\"now\\"","gap":NaN}]'.replace("KEY", ANTHROPIC_KEY),
+            '[{"caf\\u00e9":"use [REDACTED:anthropic_key] \\"now\\"","gap":NaN}]',
+        ),
+    ],
+)
+def test_without_a_policy_json_text_with_escapes_that_hide_nothing_stays_as_written(result: str, sent: str) -> None:
+    envelope = build_envelope(turn_of(AGENT, tool(**{"gen_ai.tool.call.result": result})))
+    assert envelope["spans"][1]["payload"]["result"] == sent
     assert redactions(envelope) == 1
 
 

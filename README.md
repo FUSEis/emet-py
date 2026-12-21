@@ -175,7 +175,7 @@ Emet needs the content of a turn to check it: the user's question, each model ca
 - **Secrets are redacted** from every string: keys and tokens of common providers (OpenAI, Anthropic, AWS, GitHub, GitLab, Slack, Stripe, Google, npm), bearer tokens, JWTs, passwords in URLs, assignments such as `DB_PASSWORD=...`, values under keys such as `password` or `api_key`, and your Emet key itself. Redaction is best effort; tell us about a pattern it misses.
 - **The system prompt** travels as a SHA-256 hash, never as text. Context you send as a retrieval span is sent as text.
 - **Images and files** sent inline are replaced by their type, size and digest.
-- **JSON sent as text**, such as a tool result that holds a list of rows, is read, so a value under a key such as `password` is redacted inside it too. JSON nested more than 200 levels deep is not read and not sent: its size and digest take its place, because no key inside it can be checked.
+- **JSON sent as text**, such as a tool result that holds a list of rows, is read, so a value under a key such as `password` is redacted inside it too. The secret patterns run on its decoded strings as well, so an escape such as `\/` or `\"` does not hide a secret from them. JSON nested more than 200 levels deep is not read and not sent: its size and digest take its place, because no key inside it can be checked.
 - **Errors** carry their message, never the stack trace.
 - **Span attributes** are limited to an allowlist of GenAI fields; framework dumps such as Pydantic AI's message history are dropped.
 
