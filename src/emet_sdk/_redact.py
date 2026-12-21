@@ -49,7 +49,7 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str], int]] = [
     ),
 ]
 
-# A string value under a key named like this is a credential, whatever it looks like
+# A string or number under a key named like this is a credential, whatever it looks like
 SENSITIVE_KEY = re.compile(
     r"(?i)\A(?:.*[_.\-])?(?:password|passwd|secret|token|api_?key|access_?key|private_?key|authorization|credentials?)\Z"
 )
@@ -181,7 +181,7 @@ class Scrubber:
                     self._count("field")
                     masked_key = self.text(key)
                     out[masked_key] = f"[MASKED:{masked_key.lower()[:64]}]"
-                elif isinstance(key, str) and isinstance(item, str) and item and SENSITIVE_KEY.match(key):
+                elif isinstance(key, str) and _credential(item) and SENSITIVE_KEY.match(key):
                     self._count("secret_field")
                     out[self.text(key)] = "[REDACTED:secret_field]"
                 else:
@@ -242,6 +242,10 @@ class Scrubber:
 
 
 _PLACEHOLDERS = re.compile(r"\[REDACTED:[^\]]*\]|" + re.escape(PLACEHOLDER_PREFIX) + r"[0-9a-f]+")
+
+
+def _credential(value: Any) -> bool:
+    return (isinstance(value, str) and value != "") or (isinstance(value, int | float) and not isinstance(value, bool))
 
 
 def _json_container(text: str, limit: int = JSON_DEPTH_MAX) -> tuple[Any, bool]:

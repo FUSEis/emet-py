@@ -88,7 +88,7 @@ def test_a_json_string_holding_json_text_keeps_its_layers(redaction: Redaction |
         '[ {"caf\\u00e9":1.50,\n  "note":"a \\"quoted\\" word"} ]',
         '"a \\"quoted\\" word, caf\\u00e9"',
         json.dumps(json.dumps([{"user": "ana", "spend": 1.5}])),
-        '[{"password": ""}, {"password": null}, {"token": 5}]',
+        '[{"password": ""}, {"password": null}, {"token": true}, {"max_tokens": 5, "input_tokens": 12}]',
     ],
 )
 def test_json_text_with_nothing_to_redact_is_sent_byte_for_byte(result: str, redaction: Redaction | None) -> None:
@@ -208,6 +208,50 @@ def test_without_a_policy_json_text_with_escapes_that_hide_nothing_stays_as_writ
     envelope = build_envelope(turn_of(AGENT, tool(**{"gen_ai.tool.call.result": result})))
     assert envelope["spans"][1]["payload"]["result"] == sent
     assert redactions(envelope) == 1
+
+
+NUMBERS = {"api_key": 4815162342, "pin": {"token": 0.5, "secret": 0}, "max_tokens": 5, "password": True, "port": 5432}
+NUMBERS_SENT = {
+    "api_key": "[REDACTED:secret_field]",
+    "pin": {"token": "[REDACTED:secret_field]", "secret": "[REDACTED:secret_field]"},
+    "max_tokens": 5,
+    "password": True,
+    "port": 5432,
+}
+
+
+@pytest.mark.parametrize("redaction", POLICIES, ids=["no policy", "policy"])
+def test_a_number_under_a_credential_key_is_redacted(redaction: Redaction | None) -> None:
+    messages = [{"role": "user", "parts": [{"type": "text", "content": json.dumps(NUMBERS)}]}]
+    senders = {
+        "object": tool(**{"gen_ai.tool.call.result": json.dumps(NUMBERS)}),
+        "text": tool(**{"gen_ai.tool.call.result": json.dumps([NUMBERS])}),
+        "message": chat(messages),
+    }
+    for name, sender in senders.items():
+        envelope = build_envelope(turn_of(AGENT, sender), (), redaction)
+        payload = envelope["spans"][1]["payload"]
+        sent = payload["result"] if "result" in payload else payload["input_messages"][0]["parts"][0]["content"]
+        assert "4815162342" not in json.dumps(envelope)
+        if name == "object":
+            assert sent == NUMBERS_SENT
+        else:
+            assert json.loads(sent) == ([NUMBERS_SENT] if name == "text" else NUMBERS_SENT)
+        assert redactions(envelope) == 3
+
+
+@pytest.mark.parametrize("redaction", POLICIES, ids=["no policy", "policy"])
+def test_a_list_or_object_under_a_credential_key_is_walked_not_replaced(redaction: Redaction | None) -> None:
+    result = {
+        "credentials": {"user": "ana", "password": 4815162342, "port": 5432},
+        "token": [7, {"secret": 4815162342}],
+    }
+    envelope = build_envelope(turn_of(AGENT, tool(**{"gen_ai.tool.call.result": json.dumps(result)})), (), redaction)
+    assert envelope["spans"][1]["payload"]["result"] == {
+        "credentials": {"user": "ana", "password": "[REDACTED:secret_field]", "port": 5432},
+        "token": [7, {"secret": "[REDACTED:secret_field]"}],
+    }
+    assert redactions(envelope) == 2
 
 
 EARLIER = "hunter2pw"
