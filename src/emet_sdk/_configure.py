@@ -246,7 +246,8 @@ def configure(
 ) -> None:
     """Adds Emet to the global TracerProvider, creating an SDK provider when the app has none.
 
-    Reads the key from EMET_APPLICATION_KEY; without it, logs that Emet is off and does nothing else. Call it after
+    Reads the key from EMET_APPLICATION_KEY; without it, logs that Emet is off and only keeps tracer_provider for
+    tool_call(). Call it after
     the app's own tracing setup, such as logfire.configure(). Called before it, Emet joins the provider the app has
     set by the first turn(), and creates one only when there is still none; a span started before that turn is not
     recorded. An app that already exports elsewhere keeps doing so, with the same sampling. Calling it again does
@@ -259,7 +260,8 @@ def configure(
     on_payload receives a copy of each turn after every masking rule, before it is split into batches and sent.
     dry_run builds and masks each turn but never sends it, and needs no key.
     tracer_provider is for an app that keeps its provider out of the global slot: Emet joins that provider at once,
-    tool_call() records on it, and the global one is left alone. Pass the same one to your model client.
+    tool_call() records on it, and the global one is left alone; a later call without one keeps it. Pass the same one
+    to your model client.
     """
     global _processor, _worker, _reports, _dry_run, _tracer_provider
     global _said_off, _said_bad_endpoint, _said_bad_provider
@@ -270,7 +272,8 @@ def configure(
     with _lock:
         if _processor is not None:
             return
-        _tracer_provider = tracer_provider
+        if tracer_provider is not None:
+            _tracer_provider = tracer_provider
         try:
             redaction = from_environment(redaction)
         except ValueError as error:

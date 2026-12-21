@@ -350,6 +350,16 @@ def test_without_a_key_tool_calls_still_go_to_the_provider_passed_in(monkeypatch
     assert [span.name for span in exporter.get_finished_spans()] == ["execute_tool get_spend", "chat"]
 
 
+def test_a_later_call_without_a_provider_keeps_the_one_passed_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("EMET_APPLICATION_KEY")
+    theirs, exporter = TracerProvider(), InMemorySpanExporter()
+    theirs.add_span_processor(SimpleSpanProcessor(exporter))
+    emet_sdk.configure(tracer_provider=theirs)
+    emet_sdk.configure()
+    private_turn(theirs)
+    assert [span.name for span in exporter.get_finished_spans()] == ["execute_tool get_spend", "chat"]
+
+
 def test_calling_it_again_does_nothing() -> None:
     emet_sdk.configure()
     first = _configure._processor
