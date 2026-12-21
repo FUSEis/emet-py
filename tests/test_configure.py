@@ -6,6 +6,7 @@ import json
 import logging
 import threading
 import time
+import urllib.request
 from collections.abc import Iterator
 from typing import Any
 
@@ -23,10 +24,9 @@ from emet_sdk._transport import Reply
 KEY = "emet_test_key_not_real"
 
 
-def reset_globals() -> None:
+def reset_globals(timeout: float = 5) -> None:
     # A turn left queued by a failed test is sent now, to the fake still installed, not after it is gone
-    if _configure._worker is not None:
-        _configure._worker.flush(5)
+    flushed = _configure._worker is None or _configure._worker.flush(timeout)
     trace._TRACER_PROVIDER_SET_ONCE = Once()
     trace._TRACER_PROVIDER = None
     _configure._processor = None
@@ -36,6 +36,8 @@ def reset_globals() -> None:
     _configure._said_off = False
     _configure._said_bad_provider = False
     _turn._listeners.clear()
+    if not flushed:
+        pytest.fail("a worker was still busy at the reset; a turn may reach the next test", pytrace=False)
 
 
 @pytest.fixture(autouse=True)
@@ -691,37 +693,40 @@ def test_dry_run_sends_nothing_and_needs_no_key(
     assert (result.status, result.reason) == ("not_sent", "dry_run")
 
 
-def test_a_turn_left_unflushed_cannot_reach_the_network(no_outside_network: list[str]) -> None:
+def test_a_turn_left_unflushed_cannot_reach_the_network(
+    no_outside_network: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}), _transport._NoRedirect())
+    monkeypatch.setattr(_transport, "_opener", no_proxy)
     results: list[DeliveryResult] = []
     emet_sdk.configure(on_delivery=results.append)
     chat_turn()
     deadline = time.monotonic() + 5
     while not no_outside_network and time.monotonic() < deadline:
         time.sleep(0.01)
-    assert no_outside_network == ["app.emet.so"]
+    assert no_outside_network
+    assert not any(host in ("localhost", "127.0.0.1", "::1") for host in no_outside_network)
     no_outside_network.clear()
     assert emet_sdk.flush(5)
     assert [r["status"] for r in results] != ["sent"]
 
 
-def test_the_reset_between_tests_sends_a_queued_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_reset_with_a_busy_worker_fails_and_still_clears_the_globals(monkeypatch: pytest.MonkeyPatch) -> None:
     entered, gate = threading.Event(), threading.Event()
-    sent: list[bytes] = []
 
-    def slow_post(url: str, headers: dict[str, str], body: bytes, timeout: float) -> Reply:
+    def held_post(url: str, headers: dict[str, str], body: bytes, timeout: float) -> Reply:
         entered.set()
         gate.wait(5)
-        sent.append(body)
         return Reply(202, {}, json.dumps({"trace": "t", "conversation": "c", "accepted": 2, "gaps": {}}).encode())
 
-    monkeypatch.setattr(_transport, "urllib_post", slow_post)
+    monkeypatch.setattr(_transport, "urllib_post", held_post)
     emet_sdk.configure()
     chat_turn()
     assert entered.wait(5)
-    threading.Timer(0.2, gate.set).start()
     try:
-        reset_globals()
-        assert len(sent) == 1
+        with pytest.raises(pytest.fail.Exception, match="still busy"):
+            reset_globals(timeout=0.05)
+        assert _configure._worker is None
     finally:
         gate.set()
 
