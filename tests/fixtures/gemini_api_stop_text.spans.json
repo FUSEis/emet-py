@@ -1,0 +1,60 @@
+{
+  "spans": [
+    {
+      "attributes": {
+        "gen_ai.input.messages": [
+          {
+            "parts": [
+              {
+                "content": "What is the capital of France?",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          }
+        ],
+        "gen_ai.operation.name": "generate_content",
+        "gen_ai.output.messages": [
+          {
+            "finish_reason": "stop",
+            "parts": [
+              {
+                "content": "Paris is the capital of France.",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          }
+        ],
+        "gen_ai.provider.name": "gemini",
+        "gen_ai.request.model": "gemini-2.0-flash",
+        "gen_ai.response.finish_reasons": [
+          "stop"
+        ],
+        "gen_ai.response.id": "resp-1",
+        "gen_ai.response.model": "gemini-2.0-flash",
+        "gen_ai.usage.input_tokens": 10,
+        "gen_ai.usage.output_tokens": 5,
+        "server.address": "generativelanguage.googleapis.com"
+      },
+      "end_time": 1800000000001000000,
+      "events": [],
+      "name": "generate_content gemini-2.0-flash",
+      "parent_span_id": null,
+      "resource": {
+        "service.name": "support-agent"
+      },
+      "span_id": 1,
+      "start_time": 1800000000000000000,
+      "status": {
+        "code": "UNSET",
+        "description": null
+      }
+    }
+  ],
+  "turn": {
+    "conversation_id": "conv-1",
+    "tenant_ref": "tenant-1",
+    "user": null
+  }
+}

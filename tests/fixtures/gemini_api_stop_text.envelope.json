@@ -1,0 +1,71 @@
+{
+  "conversation_id": "conv-1",
+  "end": true,
+  "enduser_ref": "",
+  "ingestion_mode": "sdk",
+  "resource": {
+    "service.name": "support-agent",
+    "telemetry.sdk.name": "emet-sdk",
+    "telemetry.sdk.version": "0.1.0.dev0"
+  },
+  "semconv_version": "emet-genai-1",
+  "spans": [
+    {
+      "ended_at": "2027-01-15T08:00:00.001000Z",
+      "kind": "turn",
+      "name": "emet.turn",
+      "parent_span_id": "",
+      "span_id": "turn.0000000000000001",
+      "started_at": "2027-01-15T08:00:00.000000Z",
+      "status": "ok"
+    },
+    {
+      "attributes": {
+        "gen_ai.request.model": "gemini-2.0-flash",
+        "server.address": "generativelanguage.googleapis.com"
+      },
+      "ended_at": "2027-01-15T08:00:00.001000Z",
+      "finish_reason": "stop",
+      "input_tokens": 10,
+      "is_final_output": true,
+      "kind": "model",
+      "model_name": "gemini-2.0-flash",
+      "name": "generate_content gemini-2.0-flash",
+      "operation": "generate_content",
+      "output_tokens": 5,
+      "parent_span_id": "turn.0000000000000001",
+      "payload": {
+        "input_messages": [
+          {
+            "parts": [
+              {
+                "content": "What is the capital of France?",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          }
+        ],
+        "output_messages": [
+          {
+            "finish_reason": "stop",
+            "parts": [
+              {
+                "content": "Paris is the capital of France.",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          }
+        ]
+      },
+      "provider": "gemini",
+      "response_id": "resp-1",
+      "span_id": "0000000000000001",
+      "started_at": "2027-01-15T08:00:00.000000Z",
+      "status": "ok"
+    }
+  ],
+  "tenant_ref": "tenant-1",
+  "trace_id": "0af7651916cd43dd8448eb211c80319c-turn.0000000000000001"
+}

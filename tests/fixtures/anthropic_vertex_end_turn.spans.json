@@ -3,6 +3,8 @@
     {
       "attributes": {
         "anthropic.message.stop_reason": "end_turn",
+        "anthropic.usage.cache_creation.ephemeral_1h_input_tokens": 256,
+        "anthropic.usage.cache_creation.ephemeral_5m_input_tokens": 768,
         "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"What did we spend on paid search last week?\"}]}]",
         "gen_ai.operation.name": "chat",
         "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"We spent $48,210.55 on paid search last week.\"}]}]",

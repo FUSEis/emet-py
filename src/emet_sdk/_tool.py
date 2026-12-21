@@ -11,6 +11,7 @@ from opentelemetry import trace
 from opentelemetry.trace import Span, Tracer
 
 from emet_sdk import _configure
+from emet_sdk._redact import NESTED_TOO_DEEP
 from emet_sdk._version import VERSION
 
 TRACER_NAME = "emet_sdk"
@@ -59,4 +60,9 @@ class tool_call:
 
 
 def as_text(value: Any) -> str:
-    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except RecursionError:
+        return NESTED_TOO_DEEP
