@@ -1,4 +1,4 @@
-"""Secret redaction and cleanup applied to every string Emet receives. Patterns match the ones Emet uses elsewhere."""
+"""Secret redaction, cleanup and the customer's masking rules. Secret patterns match the ones Emet uses elsewhere."""
 
 from __future__ import annotations
 
@@ -146,7 +146,7 @@ def walk(value: Any, transform: Callable[[str], str]) -> Any:
             transform(key) if isinstance(key, str) else key: walk(item, transform)
             for key, item in value.items()  # pyright: ignore[reportUnknownVariableType]
         }
-    if isinstance(value, list):
+    if isinstance(value, list | tuple):
         return [walk(item, transform) for item in value]  # pyright: ignore[reportUnknownVariableType]
     return value
 
@@ -160,38 +160,58 @@ class Scrubber:
         self.redactions = 0
         self.counts: dict[str, int] = {}
         self._keyed = 0
+        self.outer = 0
+
+    def fixed(self, text: str) -> str:
+        """Cleans a field name, a fixed value or an id Emet pairs on. The customer's rules never see it."""
+        text, count = redact(clean_text(text), self.secrets)
+        self.redactions += count
+        if count and self.redaction is not None:
+            self.counts["secret"] = self.counts.get("secret", 0) + count
+        return text
+
+    def field(self, key: str) -> str | None:
+        """The marker that replaces the value under a key the fields rule names, or None."""
+        if self.redaction is None or not self.redaction.masks_field(key):
+            return None
+        self._count("field")
+        return f"[MASKED:{key.lower()[:64]}]"
 
     def text(self, text: str) -> str:
         if BASE64_RUN.match(text):
             return media_descriptor("base64", text.strip())
-        text, count = redact(clean_text(text), self.secrets)
-        self.redactions += count
+        text = self.fixed(text)
         if self.redaction is not None:
-            if count:
-                self.counts["secret"] = self.counts.get("secret", 0) + count
             before = sum(self.counts.values())
             text = self.redaction.text(text, self.counts)
             self.redactions += sum(self.counts.values()) - before
         return text
 
-    def __call__(self, value: Any, depth: int = 0) -> Any:
-        if isinstance(value, dict | list) and depth >= SCRUB_DEPTH_MAX:
+    def __call__(self, value: Any, keep_keys: bool = False, depth: int | None = None) -> Any:
+        """Masks the app's data, keys included. keep_keys leaves the outer keys, which the envelope wrote."""
+        if depth is None:
+            depth = self.outer
+        if isinstance(value, dict | list | tuple) and depth >= SCRUB_DEPTH_MAX:
             return NESTED_TOO_DEEP
         if isinstance(value, dict):
             out: dict[Any, Any] = {}
             for key, item in value.items():  # pyright: ignore[reportUnknownVariableType]
-                if isinstance(key, str) and self.redaction is not None and self.redaction.masks_field(key):
+                if not isinstance(key, str):
+                    out[key] = self(item, depth=depth + 1)
+                    continue
+                name = self.fixed(key) if keep_keys else self.text(key)
+                if self.redaction is not None and self.redaction.masks_field(key):
                     self._count("field")
-                    masked_key = self.text(key)
-                    out[masked_key] = f"[MASKED:{masked_key.lower()[:64]}]"
-                elif isinstance(key, str) and _credential(item) and SENSITIVE_KEY.match(key):
+                    out[name] = f"[MASKED:{name.lower()[:64]}]"
+                elif _credential(item) and SENSITIVE_KEY.match(key):
                     self._count("secret_field")
-                    out[self.text(key)] = "[REDACTED:secret_field]"
+                    out[name] = "[REDACTED:secret_field]"
                 else:
-                    out[self.text(key) if isinstance(key, str) else key] = self(item, depth + 1)
+                    out[name] = self(item, depth=depth + 1)
             return out
-        if isinstance(value, list):
-            return [self(item, depth + 1) for item in value]  # pyright: ignore[reportUnknownVariableType]
+        # OpenTelemetry hands nested sequences over as tuples
+        if isinstance(value, list | tuple):
+            return [self(item, depth=depth + 1) for item in value]  # pyright: ignore[reportUnknownVariableType]
         if isinstance(value, str):
             try:
                 decoded, repeated = _json_container(value, min(JSON_DEPTH_MAX, SCRUB_DEPTH_MAX - depth))
@@ -201,7 +221,7 @@ class Scrubber:
                 return media_descriptor("application/json", value)
             if decoded is not None:
                 redactions, keyed = self.redactions, self._keyed
-                masked = self(decoded, _inside(decoded, depth))
+                masked = self(decoded, depth=_inside(decoded, depth))
                 if repeated:
                     # Only the last value of a repeated key was checked, so the earlier ones are never sent
                     self._keyed += 1
@@ -232,7 +252,7 @@ class Scrubber:
             rest, _ = _json_container(written, min(JSON_DEPTH_MAX, SCRUB_DEPTH_MAX - depth))
         except NestedTooDeep:
             rest = None
-        if rest is not None and Scrubber(self.secrets)(rest, _inside(rest, depth)) == walk(rest, clean_text):
+        if rest is not None and Scrubber(self.secrets)(rest, depth=_inside(rest, depth)) == walk(rest, clean_text):
             return written
         self.redactions = counted
         return json.dumps(masked, ensure_ascii=False)
