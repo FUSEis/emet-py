@@ -636,9 +636,11 @@ def test_a_tool_result_kept_as_data_and_nested_too_deeply_does_not_stop_the_turn
     value = structure(levels, kind, {"password": PHRASE, "files": [image]})
     part = {"type": "tool_call_response", "id": "c1", "response": value}
     model = op("chat", **{"gen_ai.input.messages": [{"role": "tool", "parts": [part]}]})
-    envelope = build_envelope(turn_of(AGENT, span(2, 1, "chat", model)), (), redaction)
+    runner = tool(**{"anthropic.tool_result.content": [value]})
+    envelope = build_envelope(turn_of(AGENT, runner, span(3, 1, "chat", model)), (), redaction)
     sent = json.dumps(envelope)
     assert PHRASE not in sent and "aGVsbG8gd29ybGQ=" not in sent
-    assert [entry["span_id"][-1] for entry in envelope["spans"]] == ["1", "2"]
-    [message] = envelope["spans"][1]["payload"]["input_messages"]
+    assert [entry["span_id"][-1] for entry in envelope["spans"]] == ["1", "2", "3"]
+    assert "result" in envelope["spans"][1]["payload"]
+    [message] = envelope["spans"][2]["payload"]["input_messages"]
     assert message["parts"][0]["response"]

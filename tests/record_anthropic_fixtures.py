@@ -11,6 +11,7 @@ from typing import Any
 
 import anthropic
 import httpx2
+from anthropic import beta_tool
 from anthropic.lib.vertex import AnthropicVertex
 from anthropic.types import MessageParam, ToolResultBlockParam
 from opentelemetry.sdk.trace import TracerProvider
@@ -169,11 +170,31 @@ def tool_turn(provider: TracerProvider) -> None:
     )
 
 
+@beta_tool
+def get_spend(channel: str) -> str:
+    """Returns spend for a channel."""
+    return '{"spend": 48210.55, "currency": "USD"}'
+
+
+def tool_runner(provider: TracerProvider) -> None:
+    # Anthropic's tool runner runs the tool itself and records its result on a tool span
+    client = direct(provider, [message("tool_use", TOOL_USE), message("end_turn", ANSWER, "msg_01Aq9w938a90dw8q")])
+    runner = client.beta.messages.tool_runner(
+        model="claude-sonnet-4-5",
+        max_tokens=1024,
+        system=SYSTEM,
+        tools=[get_spend],
+        messages=[{"role": "user", "content": str(QUESTION["content"])}],
+    )
+    runner.until_done()
+
+
 def main() -> None:
     record("anthropic_vertex_end_turn", end_turn)
     record("anthropic_vertex_max_tokens", max_tokens)
     record("anthropic_vertex_stream_max_tokens", stream_max_tokens)
     record("anthropic_tool_turn", tool_turn)
+    record("anthropic_tool_runner", tool_runner)
 
 
 if __name__ == "__main__":

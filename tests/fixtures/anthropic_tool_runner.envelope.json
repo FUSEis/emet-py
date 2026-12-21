@@ -1,0 +1,173 @@
+{
+  "conversation_id": "thread-7",
+  "end": true,
+  "enduser_ref": "",
+  "ingestion_mode": "sdk",
+  "resource": {
+    "deployment.environment.name": "development",
+    "service.name": "support-agent",
+    "service.version": "1.4.0",
+    "telemetry.sdk.name": "emet-sdk",
+    "telemetry.sdk.version": "0.1.0.dev0"
+  },
+  "semconv_version": "emet-genai-1",
+  "spans": [
+    {
+      "attributes": {
+        "gen_ai.request.model": "claude-sonnet-4-5"
+      },
+      "ended_at": "2027-01-15T08:00:00.007000Z",
+      "kind": "turn",
+      "model_name": "claude-sonnet-4-5",
+      "name": "anthropic.messages.tool_runner",
+      "operation": "invoke_agent",
+      "parent_span_id": "",
+      "provider": "anthropic",
+      "span_id": "0000000000000001",
+      "started_at": "2027-01-15T08:00:00.000000Z",
+      "status": "ok"
+    },
+    {
+      "attributes": {
+        "gen_ai.request.max_tokens": 1024,
+        "gen_ai.request.model": "claude-sonnet-4-5",
+        "server.address": "api.anthropic.com",
+        "server.port": 443
+      },
+      "cache_read_tokens": 0,
+      "cache_write_1h_tokens": 256,
+      "cache_write_tokens": 1024,
+      "ended_at": "2027-01-15T08:00:00.002000Z",
+      "finish_reason": "tool_use",
+      "input_tokens": 180,
+      "kind": "model",
+      "model_name": "claude-sonnet-4-5",
+      "name": "anthropic.messages.create",
+      "operation": "chat",
+      "output_tokens": 24,
+      "parent_span_id": "0000000000000001",
+      "payload": {
+        "input_messages": [
+          {
+            "parts": [
+              {
+                "content": "What did we spend on paid search last week?",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          }
+        ],
+        "output_messages": [
+          {
+            "parts": [
+              {
+                "content": "Let me look that up.",
+                "type": "text"
+              },
+              {
+                "arguments": {
+                  "channel": "search"
+                },
+                "id": "toolu_01A09q90qw90lq917835lq9",
+                "name": "get_spend",
+                "type": "tool_call"
+              }
+            ],
+            "role": "assistant"
+          }
+        ],
+        "system_instructions": [
+          {
+            "content": "a2534f12707663fb2f7305ff80abebdf6ffc3ff8cc071c6e1c66022a86a42b49",
+            "name": "sha256",
+            "type": "prompt_hash"
+          }
+        ]
+      },
+      "provider": "anthropic",
+      "response_id": "msg_01XFDUDYJgAACzvnptvVoYEL",
+      "span_id": "0000000000000002",
+      "started_at": "2027-01-15T08:00:00.001000Z",
+      "status": "ok"
+    },
+    {
+      "ended_at": "2027-01-15T08:00:00.004000Z",
+      "kind": "tool",
+      "name": "anthropic.custom_tool_use get_spend",
+      "operation": "execute_tool",
+      "parent_span_id": "0000000000000001",
+      "payload": {
+        "arguments": {
+          "channel": "search"
+        },
+        "result": {
+          "currency": "USD",
+          "spend": 48210.55
+        }
+      },
+      "provider": "anthropic",
+      "span_id": "0000000000000003",
+      "started_at": "2027-01-15T08:00:00.003000Z",
+      "status": "ok",
+      "tool_call_id": "toolu_01A09q90qw90lq917835lq9",
+      "tool_name": "get_spend"
+    },
+    {
+      "attributes": {
+        "gen_ai.request.max_tokens": 1024,
+        "gen_ai.request.model": "claude-sonnet-4-5",
+        "server.address": "api.anthropic.com",
+        "server.port": 443
+      },
+      "cache_read_tokens": 0,
+      "cache_write_1h_tokens": 256,
+      "cache_write_tokens": 1024,
+      "ended_at": "2027-01-15T08:00:00.006000Z",
+      "finish_reason": "end_turn",
+      "input_tokens": 180,
+      "is_final_output": true,
+      "kind": "model",
+      "model_name": "claude-sonnet-4-5",
+      "name": "anthropic.messages.create",
+      "operation": "chat",
+      "output_tokens": 24,
+      "parent_span_id": "0000000000000001",
+      "payload": {
+        "input_messages": [
+          {
+            "parts": [
+              {
+                "id": "toolu_01A09q90qw90lq917835lq9",
+                "response": {
+                  "currency": "USD",
+                  "spend": 48210.55
+                },
+                "type": "tool_call_response"
+              }
+            ],
+            "role": "user"
+          }
+        ],
+        "output_messages": [
+          {
+            "parts": [
+              {
+                "content": "We spent $48,210.55 on paid search last week.",
+                "type": "text"
+              }
+            ],
+            "role": "assistant"
+          }
+        ]
+      },
+      "provider": "anthropic",
+      "response_id": "msg_01Aq9w938a90dw8q",
+      "span_id": "0000000000000004",
+      "started_at": "2027-01-15T08:00:00.005000Z",
+      "status": "ok"
+    }
+  ],
+  "tenant_ref": "team_editorial",
+  "trace_id": "0af7651916cd43dd8448eb211c80319c-0000000000000001"
+}

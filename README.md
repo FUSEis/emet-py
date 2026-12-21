@@ -71,7 +71,7 @@ What makes a turn checkable:
 - **Keep each result to what the agent read.** Cut very large results to the rows the agent saw, and say how many were left out.
 - **Keep one conversation in one Application.** Emet keeps a conversation's evidence within the Application that sent it. If several agents answer in the same conversation, send them with the same key, or give each agent its own evidence.
 
-Tools that a framework instrumented, such as Pydantic AI's, already send their results. A tool your own code runs needs `tool_call()` around it, inside `turn()`. Pass the model's tool call id so Emet can pair the call with the model's request for it:
+Tools that a framework instrumented, such as Pydantic AI's, already send their results. So do the tools Anthropic's tool runner (`client.beta.messages.tool_runner`) runs, when the client records content (`content_mode` set to `content`): the SDK reads each result from the runner's tool span, and marks it truncated when the Anthropic SDK cut it to its content limit. A tool your own code runs, such as in a loop you write around `messages.create`, has no tool span and needs `tool_call()` around it, inside `turn()`. Pass the model's tool call id so Emet can pair the call with the model's request for it:
 
 ```python
 with emet_sdk.turn(tenant_ref=user.team_external_id, conversation_id=thread.id, user=user.email):
