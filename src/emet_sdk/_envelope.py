@@ -391,7 +391,7 @@ def fit_attributes(kept: dict[str, Any], keep: tuple[str, ...] = ()) -> dict[str
 
 
 def _decode(value: Any) -> Any:
-    """Returns a JSON attribute as the value it encodes, or the raw value when it is not JSON or nests too deeply."""
+    """Returns a JSON attribute as the value it encodes, or the raw value when it is not JSON."""
     if isinstance(value, str):
         try:
             return load_json(value)
