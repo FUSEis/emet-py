@@ -60,7 +60,7 @@ MEDIA_PART_TYPES = ("blob", "binary", "file", "image")
 NORMAL_FINISHES = frozenset({"stop", "end_turn", "stop_sequence"})
 MAX_TOKENS = 2_147_483_647
 # Keys the envelope or a GenAI library writes around the app's values. No masking rule is shown them
-MESSAGE_KEYS = ("name", "content", "tool_calls", "function_call", "tool_call_id")
+MESSAGE_KEYS = ("name", "content", "tool_calls", "function_call")
 PART_KEYS = ("content", "name", "arguments", "response", "mime_type", "modality", "file_id", "uri")
 DEFINITION_KEYS = ("name", "description", "parameters")
 ROW_KEYS = ("content", "id", "score")
@@ -525,7 +525,9 @@ def _masked(
 
 
 def _masked_message(message: dict[str, Any], scrub: Scrubber) -> dict[str, Any]:
-    return _masked(message, scrub, MESSAGE_KEYS, fixed=("role", "finish_reason"), shaped={"parts": _masked_parts})
+    return _masked(
+        message, scrub, MESSAGE_KEYS, fixed=("role", "finish_reason", "tool_call_id"), shaped={"parts": _masked_parts}
+    )
 
 
 def _masked_parts(parts: Any, scrub: Scrubber) -> Any:
