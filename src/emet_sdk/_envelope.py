@@ -717,10 +717,11 @@ def _block_text(block: Any, scrub: Scrubber | None = None) -> str | None:
     if kind == "text":
         return _field_or(scrub, "text", block["text"]) if isinstance(block.get("text"), str) else None
     if kind == "search_result":
-        if _blocks_text(block.get("content")) is None:
+        # Read once per level; with a scrubber the caller has already read these blocks without one
+        body = _field_or(scrub, "content", None) or _blocks_text(block.get("content"), scrub)
+        if body is None:
             return None
         head = [_field_or(scrub, key, block[key]) for key in ("title", "source") if isinstance(block.get(key), str)]
-        body = _field_or(scrub, "content", None) or _blocks_text(block["content"], scrub) or ""
         return "\n".join([*(h for h in head if h), body])
     return _file_descriptor(block) or f"[{kind} not sent]"
 

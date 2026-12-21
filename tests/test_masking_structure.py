@@ -536,6 +536,30 @@ def test_search_results_in_a_tool_result_are_sent_as_text() -> None:
     assert tool_response([block]) == "Refund policy\nkb://article-12\nRefunds take 5 days."
 
 
+def test_nested_search_results_are_read_once_per_level(monkeypatch: pytest.MonkeyPatch) -> None:
+    from emet_sdk import _envelope
+
+    levels = 40
+    block: dict[str, Any] = {"type": "text", "text": "Refunds take 5 days."}
+    for n in range(levels):
+        block = {"type": "search_result", "source": f"kb://{n}", "title": "t", "content": [block]}
+    reads = 0
+    read = _envelope._block_text
+
+    def counted(*args: Any) -> Any:
+        nonlocal reads
+        reads += 1
+        return read(*args)
+
+    monkeypatch.setattr(_envelope, "_block_text", counted)
+    assert tool_response([block]).endswith("kb://0\nRefunds take 5 days.")
+    assert reads == 2 * (levels + 1)
+    reads = 0
+    masked = tool_response([block], Redaction(fields=["source"]))
+    assert masked.count("[MASKED:source]") == levels and "kb://" not in masked
+    assert reads == 2 * (levels + 1)
+
+
 def test_a_list_the_tool_returned_stays_the_apps_data() -> None:
     redaction = Redaction(terms={"text co": ["Text"]}, key=KEY)
     text = redaction.placeholder("Text")
