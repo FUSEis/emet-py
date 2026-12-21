@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from typing import Any
+from uuid import UUID
 
 import fake_vertex
 from anthropic.lib.vertex import AsyncAnthropicVertex
@@ -57,16 +58,18 @@ FastAPIInstrumentor.instrument_app(app)
 
 class ChatIn(BaseModel):
     message: str
-    thread_id: str
+    # An opaque id your server minted, so free text never reaches telemetry
+    thread_id: UUID
 
 
 @app.post("/chat")
 async def chat(body: ChatIn) -> dict[str, str]:
     # Take these from your server's own auth and storage, never from the request body
     team, user = "marketing", "maya@marlowhome.example"
-    thread = claude.with_options(open_telemetry={**claude.open_telemetry, "conversation_id": body.thread_id})
+    thread_id = str(body.thread_id)
+    thread = claude.with_options(open_telemetry={**claude.open_telemetry, "conversation_id": thread_id})
     messages: list[Any] = [{"role": "user", "content": body.message}]
-    with emet_sdk.turn(tenant_ref=team, conversation_id=body.thread_id, user=user):
+    with emet_sdk.turn(tenant_ref=team, conversation_id=thread_id, user=user):
         while True:
             reply = await thread.messages.create(
                 model=MODEL, max_tokens=1024, system=SYSTEM, tools=TOOLS, messages=messages

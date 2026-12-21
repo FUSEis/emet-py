@@ -389,6 +389,7 @@ def test_a_trace_the_caller_sampled_out_reaches_neither_emet_nor_the_other_expor
 
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "fastapi-claude-vertex"
+THREAD = "3f2b8a4e-6c1d-4a57-9e0b-5d7c1a2b3c4d"
 
 
 @pytest.fixture
@@ -417,14 +418,16 @@ def test_the_example_answers_and_both_pipelines_get_the_turn(
     emet: list[dict[str, Any]],
 ) -> None:
     with TestClient(example.app) as client:
-        response = client.post("/chat", json={"message": "What did we spend on paid search?", "thread_id": "thread-1"})
+        refused = client.post("/chat", json={"message": "hi", "thread_id": "maya@marlowhome.example"})
+        response = client.post("/chat", json={"message": "What did we spend on paid search?", "thread_id": THREAD})
+    assert refused.status_code == 422
     assert response.json() == {"answer": "Spend was 48,210.55 USD."}
     example.provider.force_flush()
     assert emet_sdk.flush(5)
     assert "anthropic.messages.create" in collector.names
     assert "execute_tool get_spend" in collector.names
     [batch] = emet
-    assert batch["conversation_id"] == "thread-1"
+    assert batch["conversation_id"] == THREAD
     model = [span for span in batch["spans"] if span["kind"] == "model"]
     assert [span["finish_reason"] for span in model] == ["tool_use", "end_turn"]
     [tool] = [span for span in batch["spans"] if span["kind"] == "tool"]
