@@ -13,6 +13,7 @@ from emet_sdk._envelope import build_envelope
 from emet_sdk._redact import (
     JSON_DEPTH_MAX,
     NESTED_TOO_DEEP,
+    SCRUB_DEPTH_MAX,
     STRING_LAYERS_MAX,
     NestedTooDeep,
     load_json,
@@ -333,8 +334,8 @@ def innermost(value: Any) -> Any:
     return value  # pyright: ignore[reportUnknownVariableType]
 
 
-def structure(levels: int, kind: type = list) -> Any:
-    value: Any = {"password": PHRASE}
+def structure(levels: int, kind: type = list, bottom: Any = None) -> Any:
+    value: Any = bottom or {"password": PHRASE}
     for _ in range(levels - 1):
         value = [value] if kind is list else {"a": value}
     return value
@@ -519,9 +520,29 @@ def test_json_strings_held_in_json_strings_use_up_the_depth_allowance(
         assert len(result) < 2 * len(text)
 
 
+REDACTED_BOTTOM = {"password": "[REDACTED:secret_field]"}
+
+
+def sent_as_text(levels: int, kind: type) -> str:
+    """What a structured value becomes where Emet takes text: read up to the cap, described past it."""
+    if levels <= JSON_DEPTH_MAX:
+        return json.dumps(structure(levels, kind, REDACTED_BOTTOM))
+    try:
+        return media_descriptor("application/json", json.dumps(structure(levels, kind)))
+    except RecursionError:
+        return NESTED_TOO_DEEP
+
+
+def sent_as_object(levels: int) -> Any:
+    """What an object becomes where Emet takes one: walked, and cut off where the walk stops."""
+    if levels < SCRUB_DEPTH_MAX:
+        return structure(levels, dict, REDACTED_BOTTOM)
+    return structure(SCRUB_DEPTH_MAX, dict, NESTED_TOO_DEEP)
+
+
 @pytest.mark.parametrize("redaction", POLICIES, ids=["no policy", "policy"])
 @pytest.mark.parametrize("kind", [list, dict])
-@pytest.mark.parametrize("levels", [JSON_DEPTH_MAX, 400, 5000, 100_000])
+@pytest.mark.parametrize("levels", [JSON_DEPTH_MAX, JSON_DEPTH_MAX + 1, SCRUB_DEPTH_MAX, 400, 5000, 100_000])
 def test_a_structured_value_nested_too_deeply_does_not_stop_the_turn(
     levels: int, kind: type, redaction: Redaction | None
 ) -> None:
@@ -529,11 +550,16 @@ def test_a_structured_value_nested_too_deeply_does_not_stop_the_turn(
     attributes = {"gen_ai.tool.call.arguments": value, "gen_ai.tool.call.result": value}
     model = op("chat", **{"gen_ai.input.messages": [{"role": "user", "parts": [{"type": "text", "content": value}]}]})
     envelope = build_envelope(turn_of(AGENT, tool(**attributes), span(3, 1, "chat", model)), (), redaction)
-    sent = json.dumps(envelope)
-    assert PHRASE not in sent
-    assert len(envelope["spans"]) == 3
-    assert ("[application/json not sent: " in sent) == (levels > JSON_DEPTH_MAX)
-    assert ("[REDACTED:secret_field]" in sent) == (levels == JSON_DEPTH_MAX)
+    assert PHRASE not in json.dumps(envelope)
+    _, tool_entry, model_entry = envelope["spans"]
+    text = sent_as_text(levels, kind)
+    expected = sent_as_object(levels) if kind is dict else text
+    assert set(tool_entry["payload"]) == {"arguments", "result"}
+    assert tool_entry["payload"]["arguments"] == expected
+    assert tool_entry["payload"]["result"] == expected
+    assert model_entry["payload"] == {
+        "input_messages": [{"role": "user", "parts": [{"type": "text", "content": text}]}]
+    }
 
 
 def test_tool_call_takes_a_value_nested_too_deeply(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
