@@ -334,8 +334,8 @@ def chat(inputs: list[Any], redaction: Redaction | None) -> dict[str, Any]:
     return build_envelope(turn_of(*spans), (), redaction)["spans"][1]["payload"]
 
 
-def tool_response(blocks: Any, redaction: Redaction | None = None) -> Any:
-    inputs = [{"role": "user", "parts": [{"type": "tool_call_response", "id": "c1", "response": blocks}]}]
+def tool_response(blocks: Any, redaction: Redaction | None = None, key: str = "response") -> Any:
+    inputs = [{"role": "user", "parts": [{"type": "tool_call_response", "id": "c1", key: blocks}]}]
     spans = (span(1, None, "invoke_agent", op("invoke_agent")), model(2, "msg_1", "end_turn", inputs, [], at=1))
     envelope = build_envelope(turn_of(*spans), (), redaction)
     assert_backend_accepts(envelope)
@@ -550,6 +550,66 @@ def test_a_list_the_tool_returned_stays_the_apps_data() -> None:
         {"type": "text", "text": "a"},
         {"type": "error"},
     ]
+
+
+PNG = "aGVsbG8="
+PDF = "JVBERi0xLjQ="
+IMAGE = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}
+DOCUMENT = {
+    "type": "document",
+    "source": {"type": "base64", "media_type": "application/pdf", "data": PDF},
+    "title": "Q3",
+}
+PLAIN = {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "Q3 board notes"}}
+
+
+def described(block: dict[str, Any]) -> dict[str, Any]:
+    source = block["source"]
+    return {**block, "source": {**source, "data": media_descriptor(source["media_type"], source["data"])}}
+
+
+@pytest.mark.parametrize("redaction", [None, Redaction(terms={"acme": ["Acme"]}, key=KEY)])
+def test_a_file_in_a_list_kept_as_the_apps_data_is_described_not_sent(redaction: Redaction | None) -> None:
+    by_url = {"type": "image", "source": {"type": "url", "url": "https://files.example/a.png"}}
+    nested = {"type": "document", "source": {"type": "content", "content": (IMAGE, {"type": "text", "text": "a"})}}
+    rows = [IMAGE, DOCUMENT, PLAIN, by_url, nested, {"type": "invoice", "amount": 5}, 7]
+    sent = tool_response(rows, redaction)
+    assert PNG not in sent and PDF not in sent and "board notes" not in sent
+    assert json.loads(sent) == [
+        described(IMAGE),
+        described(DOCUMENT),
+        described(PLAIN),
+        by_url,
+        {
+            "type": "document",
+            "source": {"type": "content", "content": [described(IMAGE), {"type": "text", "text": "a"}]},
+        },
+        {"type": "invoice", "amount": 5},
+        7,
+    ]
+    # A file block with a key of the app's own, in a tuple, inside an object
+    noted = {**IMAGE, "note": "chart"}
+    assert json.loads(tool_response(((noted,), {"type": "error"}), redaction)) == [
+        [described(noted)],
+        {"type": "error"},
+    ]
+    assert tool_response({"chart": IMAGE, "rows": 2}, redaction) == {"chart": described(IMAGE), "rows": 2}
+    assert json.loads(tool_response([noted], redaction, key="result")) == [described(noted)]
+
+
+def test_a_list_a_tool_returned_through_pydantic_ai_stays_a_list() -> None:
+    # Pydantic AI records what the tool returned, under result. No provider wrapped it in blocks
+    for rows in (
+        [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}],
+        [{"type": "image"}, {"type": "document", "title": "Q3", "context": "board"}],
+        [{"type": "tool_reference", "tool_name": "get_spend"}],
+    ):
+        assert json.loads(tool_response(rows, key="result")) == rows
+    redaction = Redaction(fields=["text"])
+    assert json.loads(tool_response([{"type": "text", "text": "a"}], redaction, key="result")) == [
+        {"type": "text", "text": "[MASKED:text]"}
+    ]
+    assert tool_response([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]) == "a\n\nb"
 
 
 def test_a_block_the_provider_records_by_type_alone_is_named_not_sent() -> None:

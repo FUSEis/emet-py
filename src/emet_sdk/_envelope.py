@@ -96,6 +96,7 @@ RESULT_BLOCK_KEYS = {
     "browser_state": {"type", "tabs", "state_changes", "cache_control"},
     "unknown": {"type"},
 }
+FILE_BLOCK_TYPES = ("image", "document")
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -670,11 +671,15 @@ def _part(raw: dict[str, Any], scrub: Scrubber | None = None) -> dict[str, Any]:
     part = dict(raw)
     kind = part.get("type")
     # Pydantic AI names the outcome result; the convention, and Emet, read response
-    if kind == "tool_call_response" and "response" not in part and "result" in part:
+    returned = kind == "tool_call_response" and "response" not in part and "result" in part
+    if returned:
         part["response"] = part.pop("result")
-    if kind == "tool_call_response":
-        text = _blocks_text(part.get("response"))
-        if text is not None:
+    if kind == "tool_call_response" and "response" in part:
+        # Under result the value is what the tool returned, never a provider's blocks
+        text = None if returned else _blocks_text(part["response"])
+        if text is None:
+            part["response"] = _files_described(part["response"])
+        else:
             # A second pass, so a list that is not unwrapped counts no field
             part["response"] = _blocks_text(part["response"], scrub) if scrub is not None else text
     for key in ("arguments", "response"):
@@ -716,10 +721,27 @@ def _block_text(block: Any, scrub: Scrubber | None = None) -> str | None:
         head = [_field_or(scrub, key, block[key]) for key in ("title", "source") if isinstance(block.get(key), str)]
         body = _field_or(scrub, "content", None) or _blocks_text(block["content"], scrub) or ""
         return "\n".join([*(h for h in head if h), body])
+    return _file_descriptor(block) or f"[{kind} not sent]"
+
+
+def _file_descriptor(block: Mapping[str, Any]) -> str | None:
+    """The descriptor of the file an image or document block carries inline. None when it carries none."""
     source = block.get("source")
-    if isinstance(source, Mapping) and isinstance(source.get("data"), str):
-        return media_descriptor(str(source.get("media_type") or kind), source["data"])
-    return f"[{kind} not sent]"
+    if block.get("type") not in FILE_BLOCK_TYPES or not isinstance(source, Mapping):
+        return None
+    data = source.get("data")
+    return media_descriptor(str(source.get("media_type") or block["type"]), data) if isinstance(data, str) else None
+
+
+def _files_described(value: Any) -> Any:
+    """A tool result kept as the app's data, with a descriptor in place of each file a provider block carries inline."""
+    if isinstance(value, Mapping):
+        row = {key: _files_described(item) for key, item in value.items()}
+        descriptor = _file_descriptor(row)
+        return row if descriptor is None else {**row, "source": {**row["source"], "data": descriptor}}
+    if isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray):
+        return [_files_described(item) for item in value]
+    return value
 
 
 def _field_or(scrub: Scrubber | None, key: str, value: Any) -> Any:
