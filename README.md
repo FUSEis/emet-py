@@ -161,7 +161,7 @@ To read a report later, from a job or another request, store the `trace` of the 
 
 ### Claude on Vertex AI, with one OpenTelemetry pipeline
 
-The Anthropic SDK writes a span for each request on its own, so there is nothing to add to your Claude calls. Your app keeps one tracing pipeline: its exporters, such as an OTLP backend, and Emet receive the same spans. [examples/fastapi-claude-vertex](https://github.com/FUSEis/emet-py/tree/main/examples/fastapi-claude-vertex) runs this offline.
+The Anthropic SDK writes a span for each request on its own, so there is nothing to add to your Claude calls. Your app keeps one tracing pipeline: its exporters, such as an OTLP backend, and Emet receive the same spans, plus one `execute_tool` span for each `tool_call()` you add. [examples/fastapi-claude-vertex](https://github.com/FUSEis/emet-py/tree/main/examples/fastapi-claude-vertex) runs this offline.
 
 ```python
 import emet_sdk

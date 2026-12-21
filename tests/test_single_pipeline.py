@@ -11,7 +11,7 @@ import logging
 import sys
 import threading
 from collections.abc import Generator, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -147,7 +147,7 @@ def reply(body: dict[str, Any] | str) -> httpx2.Response:
     return httpx2.Response(200, json=body)
 
 
-def make_app() -> FastAPI:
+def make_app(with_emet: bool = True) -> FastAPI:
     """An orchestrator that calls Claude on Vertex AI and runs its own tools between the calls."""
     tool_replies = [message("tool_use", TOOL_USE), message("end_turn", ANSWER, "msg_01Aq9w938a90dw8q")]
 
@@ -173,10 +173,16 @@ def make_app() -> FastAPI:
     )
     app = FastAPI()
 
+    def turn(thread: str, **kwargs: str) -> AbstractContextManager[Any]:
+        return emet_sdk.turn("team_editorial", thread, **kwargs) if with_emet else nullcontext()
+
+    def tool(block: Any) -> AbstractContextManager[Any]:
+        return emet_sdk.tool_call(block.name, block.input, call_id=block.id) if with_emet else nullcontext()
+
     @app.post("/chat/{thread}")
     async def chat(thread: str, body: dict[str, str]) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
         messages: list[Any] = [{"role": "user", "content": body["question"]}]
-        with emet_sdk.turn("team_editorial", thread, user="ada@acme.example"):
+        with turn(thread, user="ada@acme.example"):
             while True:
                 answer = await claude.messages.create(
                     model=MODEL, max_tokens=1024, system=SYSTEM, tools=TOOLS, messages=messages
@@ -186,8 +192,9 @@ def make_app() -> FastAPI:
                 results: list[Any] = []
                 for block in answer.content:
                     if block.type == "tool_use":
-                        with emet_sdk.tool_call(block.name, block.input, call_id=block.id) as call:
-                            call.result(ROWS)
+                        with tool(block) as call:
+                            if call:
+                                call.result(ROWS)
                         results.append({"type": "tool_result", "tool_use_id": block.id, "content": json.dumps(ROWS)})
                 messages += [{"role": "assistant", "content": answer.content}, {"role": "user", "content": results}]
         return {"answer": "".join(block.text for block in answer.content if block.type == "text")}
@@ -196,7 +203,7 @@ def make_app() -> FastAPI:
     @app.post("/stream/{thread}")
     def streamed(thread: str, body: dict[str, str]) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
         with (
-            emet_sdk.turn("team_editorial", thread),
+            turn(thread),
             streaming.messages.stream(
                 model=MODEL, max_tokens=1024, system=SYSTEM, messages=[{"role": "user", "content": body["question"]}]
             ) as events,
@@ -219,7 +226,7 @@ class Run:
 
 @contextmanager
 def running(collector: Collector, emet_at: str | None) -> Generator[Run]:
-    """The app with its own tracing, and emet_sdk.configure() before it, after it, or not at all."""
+    """The app with its own tracing, and emet_sdk.configure() before it, after it, or no emet_sdk in the app at all."""
     reset_globals()
     if emet_at == "before":
         emet_sdk.configure(service_name="orchestrator")
@@ -230,7 +237,7 @@ def running(collector: Collector, emet_at: str | None) -> Generator[Run]:
     trace.set_tracer_provider(provider)
     if emet_at == "after":
         emet_sdk.configure(service_name="orchestrator")
-    app = make_app()
+    app = make_app(with_emet=emet_at is not None)
     FastAPIInstrumentor.instrument_app(app)
     try:
         with TestClient(app) as client:
@@ -274,8 +281,17 @@ def by_kind(batch: dict[str, Any], kind: str) -> list[dict[str, Any]]:
     return [span for span in batch["spans"] if span["kind"] == kind]
 
 
+TOOL_SPAN_ATTRIBUTES = {
+    "gen_ai.operation.name": "execute_tool",
+    "gen_ai.tool.name": "get_spend",
+    "gen_ai.tool.call.id": TOOL_USE[1]["id"],
+    "gen_ai.tool.call.arguments": json.dumps({"channel": "search"}),
+    "gen_ai.tool.call.result": json.dumps(ROWS),
+}
+
+
 @pytest.mark.parametrize("emet_at", ["after", "before"])
-def test_the_apps_other_exporters_receive_the_same_spans_with_emet_as_without(
+def test_emet_adds_only_the_tool_spans_and_leaves_every_other_span_as_the_app_made_it(
     collector: Collector, emet: list[dict[str, Any]], emet_at: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     with running(collector, None) as run:
@@ -284,9 +300,10 @@ def test_the_apps_other_exporters_receive_the_same_spans_with_emet_as_without(
     with running(collector, emet_at) as run:
         with_emet = both_turns(run)
         assert emet_sdk.flush(5)
-    assert with_emet == without
-    assert collector.names == without_names
-    # The app's request and tool spans are there too, not only Claude's
+    tool_spans = [span for span in with_emet if span["scope"] == "emet_sdk"]
+    others = [span for span in with_emet if span["scope"] != "emet_sdk"]
+    # Names, attributes, events, links, parents, status and resource of the app's own spans
+    assert others == without
     assert [span["name"] for span in without if span["kind"] in ("SERVER", "CLIENT")] == [
         "anthropic.messages.create",
         "anthropic.messages.create",
@@ -294,7 +311,22 @@ def test_the_apps_other_exporters_receive_the_same_spans_with_emet_as_without(
         "anthropic.messages.create",
         "POST /stream/{thread}",
     ]
-    assert "execute_tool get_spend" in without_names
+    assert not [name for name in without_names if name.startswith("execute_tool")]
+    # tool_call() adds the one span GenAI semantic conventions define for a tool run by the app's own code
+    [tool_span] = tool_spans
+    assert tool_span == {
+        "name": "execute_tool get_spend",
+        "parent": "POST /chat/{thread}",
+        "kind": "INTERNAL",
+        "scope": "emet_sdk",
+        "status": ("UNSET", None),
+        "attributes": TOOL_SPAN_ATTRIBUTES,
+        "events": [],
+        "links": 0,
+        "resource": without[0]["resource"],
+        "sampled": True,
+    }
+    assert sorted(collector.names) == sorted([*without_names, "execute_tool get_spend"])
     assert len(emet) == 2
     assert "Overriding of current TracerProvider" not in caplog.text
 
