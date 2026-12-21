@@ -475,16 +475,26 @@ def fit_attributes(kept: dict[str, Any], keep: tuple[str, ...] = ()) -> dict[str
     return kept
 
 
+def _plain(value: Any, depth: int = 0) -> Any:
+    """Turns nested tuples and mappings, as a structured attribute arrives, into lists and dicts."""
+    # Past the depth the Scrubber cuts at, the value stays as it arrived
+    if depth >= SCRUB_DEPTH_MAX:
+        return value
+    if isinstance(value, Mapping):
+        return {k: _plain(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray):
+        return [_plain(v, depth + 1) for v in value]
+    return value
+
+
 def _decode(value: Any) -> Any:
-    """Returns a JSON attribute as the value it encodes, or the raw value when it is not JSON."""
+    """Returns an attribute as the value it holds: JSON strings decoded, structured values as lists and dicts."""
     if isinstance(value, str):
         try:
             return load_json(value)
         except ValueError:
             return value
-    if isinstance(value, Sequence):
-        return list(value)
-    return value
+    return _plain(value)
 
 
 def _object_or_string(value: Any) -> Any:
@@ -737,7 +747,7 @@ def _part(raw: dict[str, Any]) -> dict[str, Any]:
     for key in ("arguments", "response"):
         if key in part:
             part[key] = _object_or_string(part[key])
-    if kind in MEDIA_PART_TYPES and isinstance(part.get("content"), str):
+    if kind in MEDIA_PART_TYPES and isinstance(part.get("content"), (str, bytes, bytearray)):
         media = part.get("mime_type") or part.get("media_type") or kind
         part["content"] = media_descriptor(str(media), part["content"])
     for key in ("type", "content", "name", "role"):
