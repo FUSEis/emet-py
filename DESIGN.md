@@ -26,7 +26,7 @@ your app ── turn() ──┐
 - **The final output** is the last model call that finished normally with text and no tool call. Normal is the provider's own word for it, such as `stop`, Gemini's `STOP` or Anthropic's `end_turn`, read from `gen_ai.response.finish_reasons`, then `anthropic.message.stop_reason`, then the output message. A call that records no reason counts as normal, and the decision reads the reason before masking.
 - **The conversation id comes from `turn()`**, never from the spans: Pydantic AI generates a fresh one per run when the app passes none.
 - **Identifiers** outside Emet's charset are sent as a readable prefix and a hash, so two distinct ids never collide.
-- **Redaction** (`_redact.py`) runs over every string the envelope carries, as the README describes, and counts what it replaced.
+- **Redaction** (`_redact.py`) removes secrets from every string the envelope carries and counts what it replaced. The customer's masking rules run only on the values the app supplied; `_envelope.py` walks each payload by its declared shape and hands the rules no field name, role, part type, finish reason or paired id.
 
 The mapping is pinned by fixtures: spans recorded from real Pydantic AI runs and Anthropic SDK calls, and the envelope each must build (`tests/fixtures/`). Emet keeps byte-identical copies of the Pydantic AI ones and posts them through its real endpoint, so a change to either side's reading of the format fails a test before it reaches a customer.
 
