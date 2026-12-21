@@ -475,12 +475,15 @@ def fit_attributes(kept: dict[str, Any], keep: tuple[str, ...] = ()) -> dict[str
     return kept
 
 
-def _plain(value: Any) -> Any:
+def _plain(value: Any, depth: int = 0) -> Any:
     """Turns nested tuples and mappings, as a structured attribute arrives, into lists and dicts."""
+    # Past the depth the Scrubber cuts at, the value stays as it arrived
+    if depth >= SCRUB_DEPTH_MAX:
+        return value
     if isinstance(value, Mapping):
-        return {k: _plain(v) for k, v in value.items()}
+        return {k: _plain(v, depth + 1) for k, v in value.items()}
     if isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray):
-        return [_plain(v) for v in value]
+        return [_plain(v, depth + 1) for v in value]
     return value
 
 

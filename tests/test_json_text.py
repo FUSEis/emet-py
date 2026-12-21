@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -594,3 +595,32 @@ def test_json_text_under_nested_content_blocks_shares_the_depth_allowance(redact
     # The blocks used 194 of the 208 levels, so the text inside is described, not decoded
     assert json.dumps(media_descriptor("application/json", text)) in sent
     assert PHRASE not in sent and text[:300] not in sent
+
+
+def as_recorded(value: Any) -> Any:
+    """The value as OpenTelemetry hands a structured attribute over: tuples and read-only mappings."""
+    levels: list[type] = []
+    while isinstance(value, list | dict) and len(value) == 1 and "password" not in value:
+        levels.append(type(value))
+        value = value[0] if isinstance(value, list) else value["a"]  # pyright: ignore[reportUnknownVariableType]
+    for kind in reversed(levels):
+        value = (value,) if kind is list else MappingProxyType({"a": value})
+    return value
+
+
+@pytest.mark.parametrize("redaction", POLICIES, ids=["no policy", "policy"])
+@pytest.mark.parametrize("kind", [list, dict])
+@pytest.mark.parametrize("levels", [JSON_DEPTH_MAX, SCRUB_DEPTH_MAX, 400, 5000, 100_000])
+def test_a_recorded_structured_value_nested_too_deeply_does_not_stop_the_turn(
+    levels: int, kind: type, redaction: Redaction | None
+) -> None:
+    content = as_recorded(structure(levels, kind))
+    messages = ({"role": "user", "parts": ({"type": "text", "content": content},)},)
+    model = op("chat", **{"gen_ai.input.messages": messages, "gen_ai.output.messages": messages})
+    envelope = build_envelope(turn_of(AGENT, span(2, 1, "chat", model)), (), redaction)
+    assert PHRASE not in json.dumps(envelope)
+    [message] = envelope["spans"][1]["payload"]["input_messages"]
+    if levels <= JSON_DEPTH_MAX:
+        assert message["parts"][0]["content"] == sent_as_text(levels, kind)
+    else:
+        assert message["parts"][0]["content"].startswith("[application/json not sent: ")
