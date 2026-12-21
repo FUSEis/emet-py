@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- Cache writes reach Emet. The SDK reads `gen_ai.usage.cache_write.input_tokens`, the name the Anthropic SDK and the current conventions use, then the older `gen_ai.usage.cache_creation.input_tokens` and the names OpenLLMetry and Pydantic AI used before, and reads cache reads the same way. A count recorded under several names is sent once. Before, a Claude call's cache writes were left out and priced as plain input.
+- Input tokens are sent as Emet prices them, so cached tokens are never counted twice. Instrumentations count cached tokens inside `gen_ai.usage.input_tokens`, while Emet adds them back for Anthropic and Bedrock, so for those providers the SDK now sends input without the cached tokens. Other providers, Claude on Vertex AI included, keep the total. A Pydantic AI or Anthropic SDK call that read from the cache was priced with those tokens twice. A span you write by hand must count cached tokens inside `gen_ai.usage.input_tokens` too, as the conventions say: for Anthropic and Bedrock, an input count copied from the provider's own usage, which leaves cached tokens out, is sent too low whenever it is at least as large as the cached tokens beside it.
+- The 1-hour part of an Anthropic cache write is sent as `cache_write_1h_tokens`, so Emet prices it at its own rate.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added
