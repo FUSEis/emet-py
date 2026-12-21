@@ -64,17 +64,28 @@ MESSAGE_KEYS = ("name", "content", "tool_calls", "function_call")
 PART_KEYS = ("content", "name", "arguments", "response", "mime_type", "media_type", "modality", "file_id", "uri")
 DEFINITION_KEYS = ("name", "description", "parameters")
 ROW_KEYS = ("content", "id", "score")
-# Provider content blocks and their sources: the types whose keys and paired ids are the provider's own
+# Provider content blocks and the objects inside them. An object of any other type is the app's data
+BLOCK_TYPES = frozenset(
+    {
+        *("text", "image", "document", "thinking", "redacted_thinking", "search_result"),
+        *("tool_use", "tool_result", "server_tool_use", "web_search_tool_result", "web_search_result"),
+        *("web_search_tool_result_error", "image_url", "input_audio", "file", "refusal"),
+        *("base64", "url", "content", "ephemeral"),
+    }
+)
 BLOCK_IDS: dict[str, tuple[str, ...]] = {
-    **dict.fromkeys(("text", "image", "document", "thinking", "image_url", "base64", "url"), ()),
-    "tool_use": ("id",),
-    "tool_result": ("tool_use_id",),
+    **dict.fromkeys(("tool_use", "server_tool_use"), ("id",)),
+    **dict.fromkeys(("tool_result", "web_search_tool_result"), ("tool_use_id",)),
 }
 TOOL_CALL_TYPES = ("function", "custom")
 BLOCK_KEYS = (
-    *("text", "thinking", "source", "content", "name", "input", "media_type", "data", "url", "image_url"),
-    *("cache_control", "citations"),
+    *("text", "thinking", "signature", "source", "content", "name", "input", "media_type", "data", "url"),
+    *("title", "context", "is_error", "error_code", "encrypted_content", "page_age", "refusal"),
+    *("image_url", "detail", "input_audio", "format", "file", "file_data", "file_id", "filename"),
+    *("cache_control", "ttl", "citations"),
 )
+# Block keys whose value is the app's own JSON
+BLOCK_DATA = ("input",)
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -579,16 +590,27 @@ def _masked_part(part: Any, scrub: Scrubber) -> Any:
 
 def _masked_content(value: Any, scrub: Scrubber) -> Any:
     """A message's content as a provider's list of typed blocks keeps the blocks' own keys, types and paired ids."""
-    return [_masked_block(block, scrub, paired=True) for block in value] if isinstance(value, list) else scrub(value)
+    return [_masked_block(block, scrub) for block in value] if isinstance(value, list) else scrub(value)
 
 
-def _masked_block(block: Any, scrub: Scrubber, paired: bool = False) -> Any:
-    kind = block.get("type") if isinstance(block, dict) else None
-    if not isinstance(kind, str) or kind not in BLOCK_IDS:
+def _masked_block(block: Any, scrub: Scrubber, inner: bool = False) -> Any:
+    """Masks a provider's block. An object inside one may carry no type; any other object is the app's data."""
+    if inner and isinstance(block, list):
+        return [_masked_block(item, scrub, inner=True) for item in block]
+    if not isinstance(block, dict):
         return scrub(block)
-    nested = _masked_content if paired else _masked_block
-    ids = BLOCK_IDS[kind] if paired else ()
-    return _masked(block, scrub, BLOCK_KEYS, fixed=("type", *ids), shaped={"source": _masked_block, "content": nested})
+    kind = block.get("type")
+    if not (isinstance(kind, str) and kind in BLOCK_TYPES) and not (inner and "type" not in block):
+        return scrub(block)
+    ids = BLOCK_IDS.get(kind, ()) if isinstance(kind, str) else ()
+    return _masked(block, scrub, BLOCK_KEYS, fixed=("type", *ids), shaped=_BLOCK_SHAPES)
+
+
+def _masked_inner(value: Any, scrub: Scrubber) -> Any:
+    return _masked_block(value, scrub, inner=True)
+
+
+_BLOCK_SHAPES = {key: _masked_inner for key in BLOCK_KEYS if key not in BLOCK_DATA}
 
 
 def _masked_response(value: Any, scrub: Scrubber) -> Any:

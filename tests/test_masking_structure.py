@@ -359,6 +359,17 @@ CONTENT = [
     {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "Acme"}},
     {"type": "tool_use", "id": "toolu_one", "name": "get_spend", "input": {"Acme": "Acme"}},
     {"type": "tool_result", "tool_use_id": "toolu_one", "content": [{"type": "text", "text": "Acme rows"}]},
+    {"type": "tool_result", "tool_use_id": "toolu_two", "is_error": True, "cache_control": {"type": "ephemeral"}},
+    {"type": "server_tool_use", "id": "srvtoolu_one", "name": "web_search", "input": {"query": "Acme"}},
+    {
+        "type": "web_search_tool_result",
+        "tool_use_id": "srvtoolu_one",
+        "content": [{"type": "web_search_result", "url": "https://Acme.example", "title": "Acme", "page_age": None}],
+    },
+    {"type": "image_url", "image_url": {"url": "https://Acme.example/a.png", "detail": "low"}},
+    {"type": "input_audio", "input_audio": {"data": "Acme", "format": "wav"}},
+    {"type": "file", "file": {"file_id": "Acme", "filename": "Acme.pdf"}},
+    {"type": "refusal", "refusal": "Not about Acme"},
 ]
 
 
@@ -376,6 +387,7 @@ def shape(value: Any) -> Any:
     "rules",
     [
         {"terms": {"t": ["text"], "s": ["source"], "i": ["image"], "u": ["toolu", "tool", "use"], "a": ["Acme"]}},
+        {"terms": {"k": ["url", "detail", "error", "type", "format", "file"], "v": ["ephemeral"], "a": ["Acme"]}},
         {"fields": ["type", "id", "tool_use_id"], "terms": {"a": ["Acme"]}},
         {"patterns": {"loose": r"[a-z]+_[a-z]+", "acme": "Acme"}},
     ],
@@ -392,6 +404,18 @@ def test_a_block_of_no_known_type_is_the_apps_data() -> None:
     [sent] = chat([{"role": "user", "content": content}], redaction)["input_messages"]
     assert "Acme" not in json.dumps(sent)
     assert sent["content"][1] == {"type": "text", "text": "x", "id": "[MASKED:id]"}
+
+
+def test_an_object_inside_a_block_keeps_only_the_providers_keys() -> None:
+    redaction = Redaction(terms={"a": ["Acme"]}, key=KEY)
+    acme = redaction.placeholder("Acme")
+    content = [
+        {"type": "tool_result", "tool_use_id": "toolu_one", "content": {"Acme": 1, "url": "Acme"}},
+        {"type": "text", "text": "x", "cache_control": {"type": "Acme", "ttl": "5m"}},
+    ]
+    [sent] = chat([{"role": "user", "content": content}], redaction)["input_messages"]
+    assert sent["content"][0]["content"] == {acme: 1, "url": acme}
+    assert sent["content"][1]["cache_control"] == {"type": acme, "ttl": "5m"}
 
 
 def test_nested_tuples_are_masked_like_lists() -> None:
