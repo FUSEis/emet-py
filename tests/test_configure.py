@@ -5,6 +5,7 @@ import hmac
 import json
 import logging
 import threading
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -25,6 +26,9 @@ KEY = "emet_test_key_not_real"
 @pytest.fixture(autouse=True)
 def fresh_globals(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     def reset() -> None:
+        # A turn left queued by a failed test is sent now, to the fake still installed, not after it is gone
+        if _configure._worker is not None:
+            _configure._worker.flush(5)
         trace._TRACER_PROVIDER_SET_ONCE = Once()
         trace._TRACER_PROVIDER = None
         _configure._processor = None
@@ -684,6 +688,19 @@ def test_dry_run_sends_nothing_and_needs_no_key(
     assert _configure.OFF_MESSAGE not in caplog.text
     result = emet_sdk.report(sent, timeout=0)
     assert (result.status, result.reason) == ("not_sent", "dry_run")
+
+
+def test_a_turn_left_unflushed_cannot_reach_the_network(no_outside_network: list[str]) -> None:
+    results: list[DeliveryResult] = []
+    emet_sdk.configure(on_delivery=results.append)
+    chat_turn()
+    deadline = time.monotonic() + 5
+    while not no_outside_network and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert no_outside_network == ["app.emet.so"]
+    no_outside_network.clear()
+    assert emet_sdk.flush(5)
+    assert [r["status"] for r in results] != ["sent"]
 
 
 def test_dry_run_opens_no_connection(monkeypatch: pytest.MonkeyPatch) -> None:
