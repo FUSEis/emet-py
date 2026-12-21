@@ -30,6 +30,10 @@ SDK_NAME = "emet-sdk"
 OPERATION = "gen_ai.operation.name"
 # Operations whose span can stand for the whole turn
 TURN_OPERATIONS = ("invoke_agent", "invoke_workflow")
+TOOL_RESULT = "gen_ai.tool.call.result"
+# Where Anthropic's tool runner records a tool's result, as content blocks, and that it cut content to its limit
+ANTHROPIC_TOOL_RESULT = "anthropic.tool_result.content"
+ANTHROPIC_TRUNCATED = "anthropic.content.truncated"
 
 OPERATION_KINDS = {
     "invoke_workflow": "workflow",
@@ -355,6 +359,8 @@ def _span(
         if reason is not None:
             entry["finish_reason"] = scrub.fixed(reason)[:32]
     entry.update(_error(span, scrub, hide_error))
+    if kind == "tool" and attrs.get(ANTHROPIC_TRUNCATED) is True:
+        entry["is_truncated"] = True
     attributes = _attributes(attrs, scrub)
     if attributes:
         entry["attributes"] = attributes
@@ -465,16 +471,18 @@ def _payload(
     payload: dict[str, Any] = {}
     if kind == "tool":
         whole_tool = hiding is not None and hiding.tool(attrs.get("gen_ai.tool.name"), attrs.get("gen_ai.tool.call.id"))
+        blocks = None if TOOL_RESULT in attrs else _result_blocks(attrs.get(ANTHROPIC_TOOL_RESULT))
         for key, attribute, category in (
             ("arguments", "gen_ai.tool.call.arguments", "tool_arguments"),
-            ("result", "gen_ai.tool.call.result", "tool_results"),
+            ("result", TOOL_RESULT, "tool_results"),
         ):
-            if attribute in attrs:
+            unwrap = key == "result" and blocks is not None
+            if attribute in attrs or unwrap:
                 if whole_tool or (redaction is not None and redaction.hides(category)):
                     payload[key] = HIDE_PLACEHOLDERS[category]
                     count(scrub.counts, category)
                 else:
-                    payload[key] = _object_or_string(attrs[attribute])
+                    payload[key] = _object_or_string(_blocks_result(blocks, scrub) if unwrap else attrs[attribute])
     elif kind == "model":
         system_texts: list[str] = []
         for key, attribute in (
@@ -695,6 +703,29 @@ def _part(raw: dict[str, Any], scrub: Scrubber | None = None) -> dict[str, Any]:
     if "id" in part and part["id"] is not None:
         part["id"] = str(part["id"])
     return part
+
+
+def _result_blocks(value: Any) -> list[Any] | None:
+    """The content blocks a tool runner recorded as a tool's result, or None when it recorded none."""
+    blocks = _decode(value)
+    return blocks if isinstance(blocks, list) and blocks else None
+
+
+def _blocks_result(blocks: Any, scrub: Scrubber) -> Any:
+    """A tool's own result out of its content blocks. Blocks that do not unwrap stay a list."""
+    if _blocks_text(blocks) is None:
+        return _plain(blocks)
+    # A second pass, so a list that is not unwrapped counts no field
+    return _blocks_text(blocks, scrub)
+
+
+def _plain(value: Any) -> Any:
+    """Nested attribute values as the lists and objects JSON has."""
+    if isinstance(value, Mapping):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, Sequence) and not isinstance(value, str | bytes):
+        return [_plain(item) for item in value]
+    return value
 
 
 def _blocks_text(value: Any, scrub: Scrubber | None = None) -> str | None:
