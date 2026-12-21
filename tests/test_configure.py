@@ -23,27 +23,28 @@ from emet_sdk._transport import Reply
 KEY = "emet_test_key_not_real"
 
 
+def reset_globals() -> None:
+    # A turn left queued by a failed test is sent now, to the fake still installed, not after it is gone
+    if _configure._worker is not None:
+        _configure._worker.flush(5)
+    trace._TRACER_PROVIDER_SET_ONCE = Once()
+    trace._TRACER_PROVIDER = None
+    _configure._processor = None
+    _configure._worker = None
+    _configure._reports = None
+    _configure._dry_run = False
+    _configure._said_off = False
+    _configure._said_bad_provider = False
+    _turn._listeners.clear()
+
+
 @pytest.fixture(autouse=True)
 def fresh_globals(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    def reset() -> None:
-        # A turn left queued by a failed test is sent now, to the fake still installed, not after it is gone
-        if _configure._worker is not None:
-            _configure._worker.flush(5)
-        trace._TRACER_PROVIDER_SET_ONCE = Once()
-        trace._TRACER_PROVIDER = None
-        _configure._processor = None
-        _configure._worker = None
-        _configure._reports = None
-        _configure._dry_run = False
-        _configure._said_off = False
-        _configure._said_bad_provider = False
-        _turn._listeners.clear()
-
     monkeypatch.setenv("EMET_APPLICATION_KEY", KEY)
     monkeypatch.delenv("EMET_ENDPOINT", raising=False)
-    reset()
+    reset_globals()
     yield
-    reset()
+    reset_globals()
 
 
 @pytest.fixture
@@ -701,6 +702,28 @@ def test_a_turn_left_unflushed_cannot_reach_the_network(no_outside_network: list
     no_outside_network.clear()
     assert emet_sdk.flush(5)
     assert [r["status"] for r in results] != ["sent"]
+
+
+def test_the_reset_between_tests_sends_a_queued_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    entered, gate = threading.Event(), threading.Event()
+    sent: list[bytes] = []
+
+    def slow_post(url: str, headers: dict[str, str], body: bytes, timeout: float) -> Reply:
+        entered.set()
+        gate.wait(5)
+        sent.append(body)
+        return Reply(202, {}, json.dumps({"trace": "t", "conversation": "c", "accepted": 2, "gaps": {}}).encode())
+
+    monkeypatch.setattr(_transport, "urllib_post", slow_post)
+    emet_sdk.configure()
+    chat_turn()
+    assert entered.wait(5)
+    threading.Timer(0.2, gate.set).start()
+    try:
+        reset_globals()
+        assert len(sent) == 1
+    finally:
+        gate.set()
 
 
 def test_dry_run_opens_no_connection(monkeypatch: pytest.MonkeyPatch) -> None:
