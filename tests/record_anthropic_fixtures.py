@@ -40,7 +40,13 @@ TOOLS: list[Any] = [
         "input_schema": {"type": "object", "properties": {"channel": {"type": "string"}}, "required": ["channel"]},
     }
 ]
-USAGE = {"input_tokens": 180, "output_tokens": 24, "cache_creation_input_tokens": 1024, "cache_read_input_tokens": 0}
+USAGE = {
+    "input_tokens": 180,
+    "output_tokens": 24,
+    "cache_creation_input_tokens": 1024,
+    "cache_read_input_tokens": 0,
+    "cache_creation": {"ephemeral_5m_input_tokens": 768, "ephemeral_1h_input_tokens": 256},
+}
 
 
 def message(
