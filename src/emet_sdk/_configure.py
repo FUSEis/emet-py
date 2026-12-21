@@ -191,14 +191,17 @@ class _AtFirstTurn:
     def __init__(self, processor: EmetSpanProcessor) -> None:
         self._processor = processor
         self._lock = threading.Lock()
-        self._tried = False
+        self._done = False
 
     def turn_opened(self, info: TurnInfo) -> None:
-        if not self._tried:
+        if not self._done:
+            # Turns opened meanwhile wait here, so none starts its spans before the processor is on
             with self._lock:
-                if not self._tried:
-                    self._tried = True
-                    self._attach()
+                if not self._done:
+                    try:
+                        self._attach()
+                    finally:
+                        self._done = True
         # Also when it could not attach: the turn is then reported as skipped, with no spans
         self._processor.turn_opened(info)
 
@@ -231,8 +234,9 @@ def configure(
 
     Reads the key from EMET_APPLICATION_KEY; without it, logs that Emet is off and does nothing else. Call it after
     the app's own tracing setup, such as logfire.configure(). Called before it, Emet joins the provider the app has
-    set by the first turn(), and creates one only when there is still none. An app that already exports elsewhere
-    keeps doing so, with the same sampling. Calling it again does nothing.
+    set by the first turn(), and creates one only when there is still none; a span started before that turn is not
+    recorded. An app that already exports elsewhere keeps doing so, with the same sampling. Calling it again does
+    nothing.
 
     service_name names the app in Emet. on_delivery receives each turn's delivery result on Emet's own thread.
     endpoint is for testing against Emet on this machine; without it, EMET_ENDPOINT is used, then production.

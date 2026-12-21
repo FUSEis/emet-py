@@ -139,6 +139,62 @@ def test_a_failure_to_join_the_provider_never_raises_into_the_app(
     assert "Emet is off: it could not join" in caplog.text
 
 
+def test_a_turn_opened_while_the_first_one_is_joining_waits_for_the_provider(
+    posts: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    joining, release, second_started = threading.Event(), threading.Event(), threading.Event()
+    real_add = _configure._add_span_processor
+
+    def slow_add() -> Any:
+        joining.set()
+        assert release.wait(5)
+        return real_add()
+
+    def second() -> None:
+        with emet_sdk.turn("team", "thread-2"):
+            second_started.set()
+            with trace.get_tracer("test").start_as_current_span("chat", attributes={"gen_ai.operation.name": "chat"}):
+                pass
+
+    emet_sdk.configure()
+    monkeypatch.setattr(_configure, "_add_span_processor", slow_add)
+    threads = [threading.Thread(target=chat_turn), threading.Thread(target=second)]
+    threads[0].start()
+    assert joining.wait(5)
+    threads[1].start()
+    # Its spans would be lost: the provider has no Emet processor yet
+    assert not second_started.wait(0.3)
+    release.set()
+    for thread in threads:
+        thread.join(5)
+    assert second_started.is_set()
+    assert emet_sdk.flush(5)
+    assert sorted(len(post["batch"]["spans"]) for post in posts) == [2, 2]
+
+
+def test_a_span_opened_before_the_first_turn_is_not_recorded_and_the_turn_is_still_sent(
+    posts: list[dict[str, Any]],
+) -> None:
+    emet_sdk.configure()
+    tracer = trace.get_tracer("app")
+    recording: list[bool] = []
+    for _ in range(2):
+        with tracer.start_as_current_span("request") as request:
+            recording.append(request.is_recording())
+            chat_turn()
+    # No provider until the first turn opens, so the first request span is a no-op one
+    assert recording == [False, True]
+    assert emet_sdk.flush(5)
+    assert [len(post["batch"]["spans"]) for post in posts] == [2, 2]
+
+
+def test_without_a_provider_of_its_own_the_app_cannot_add_a_processor_before_the_first_turn() -> None:
+    emet_sdk.configure()
+    assert not hasattr(trace.get_tracer_provider(), "add_span_processor")
+    chat_turn()
+    assert callable(getattr(trace.get_tracer_provider(), "add_span_processor", None))
+
+
 def test_adds_to_the_apps_provider_without_replacing_it(posts: list[dict[str, Any]]) -> None:
     provider = TracerProvider()
     trace.set_tracer_provider(provider)
