@@ -81,12 +81,15 @@ def clean_text(text: str) -> str:
     return LONE_SURROGATE.sub("�", text.replace("\x00", ""))
 
 
-def media_descriptor(media_type: str, data: str) -> str:
+def media_descriptor(media_type: str, data: str | bytes | bytearray) -> str:
     """Describes inline file content by type, size and digest instead of sending it."""
-    try:
-        raw = base64.b64decode("".join(data.split()), validate=True)
-    except (binascii.Error, ValueError):
-        raw = clean_text(data).encode("utf-8")
+    if isinstance(data, (bytes, bytearray)):
+        raw = bytes(data)
+    else:
+        try:
+            raw = base64.b64decode("".join(data.split()), validate=True)
+        except (binascii.Error, ValueError):
+            raw = clean_text(data).encode("utf-8")
     return f"[{media_type or 'binary'} not sent: {len(raw)} bytes, sha256 {hashlib.sha256(raw).hexdigest()}]"
 
 

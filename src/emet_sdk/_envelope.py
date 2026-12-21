@@ -520,7 +520,7 @@ def _part(raw: dict[str, Any]) -> dict[str, Any]:
     for key in ("arguments", "response"):
         if key in part:
             part[key] = _object_or_string(part[key])
-    if kind in MEDIA_PART_TYPES and isinstance(part.get("content"), str):
+    if kind in MEDIA_PART_TYPES and isinstance(part.get("content"), (str, bytes, bytearray)):
         media = part.get("mime_type") or part.get("media_type") or kind
         part["content"] = media_descriptor(str(media), part["content"])
     for key in ("type", "content", "name", "role"):
