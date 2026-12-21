@@ -34,7 +34,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
-- **Behaviour change on upgrade:** the system prompt is now sent as text in `system_instructions`, masked by the same rules as your other text, next to its SHA-256 hash. Before, only the hash was sent. To keep sending only the hash, set `Redaction(hide=["system_prompt"])` or `EMET_HIDE_SYSTEM_PROMPT=true`.
+- **Behaviour change on upgrade:** the system prompt is now sent as text in `system_instructions`, masked by the same rules as your other text, next to its SHA-256 hash. Before, only the hash was sent. With no `Redaction` configured, the prompt text leaves your process with only secret redaction applied. To keep sending only the hash, set `Redaction(hide=["system_prompt"])` or `EMET_HIDE_SYSTEM_PROMPT=true`.
 
 ### Added
 
