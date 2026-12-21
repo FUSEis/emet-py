@@ -114,6 +114,7 @@ class Scrubber:
         self.redaction = redaction
         self.redactions = 0
         self.counts: dict[str, int] = {}
+        self._keyed = 0
 
     def text(self, text: str) -> str:
         if BASE64_RUN.match(text):
@@ -144,12 +145,16 @@ class Scrubber:
             return out
         if isinstance(value, list):
             return [self(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
-        if isinstance(value, str) and self.redaction is not None:
+        if isinstance(value, str):
             decoded = _json_container(value)
             if decoded is not None:
+                redactions, keyed = self.redactions, self._keyed
                 masked = self(decoded)
-                if masked != decoded:
+                # Without a policy only a key rule rewrites the text: patterns redact it as written
+                if masked != decoded and (self.redaction is not None or self._keyed != keyed):
                     return json.dumps(masked, ensure_ascii=False)
+                if self.redaction is None:
+                    self.redactions = redactions
         number = isinstance(value, int) and not isinstance(value, bool)
         if self.redaction is not None and (number or (isinstance(value, float) and math.isfinite(value))):
             digits = str(value)
@@ -164,6 +169,7 @@ class Scrubber:
 
     def _count(self, name: str) -> None:
         self.redactions += 1
+        self._keyed += 1
         if self.redaction is not None:
             self.counts[name] = self.counts.get(name, 0) + 1
 
