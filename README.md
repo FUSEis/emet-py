@@ -198,7 +198,7 @@ thread = claude.with_options(open_telemetry={**claude.open_telemetry, "conversat
 
 ## How it works
 
-- **Adds, never replaces.** `configure()` adds one span processor to your app's `TracerProvider`. Called before your app has set one, it joins the provider your app has set by the first `turn()`, and creates one only when there is still none then. Logfire, Datadog or any other exporter keeps receiving the same spans, with the same sampling.
+- **Adds, never replaces.** `configure()` adds one span processor to your app's `TracerProvider`. Called before your app has set one, it joins the provider your app has set by the first `turn()`, and creates one only when there is still none then; until that turn there is no provider, so a span started earlier is not recorded. Logfire, Datadog or any other exporter keeps receiving the same spans, with the same sampling.
 - **Opt in per turn.** Only spans that start inside `turn()` are sent. Other agents, HTTP calls and database queries are not.
 - **Nothing written onto your spans.** The tenant, conversation and user stay inside the SDK. They never reach your other exporters, and never travel to downstream services as baggage.
 - **Never in your way.** Turns are built and sent on a background thread, and nothing that goes wrong while tracing or sending raises into your app.

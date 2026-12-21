@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+
+- An app with no `TracerProvider` of its own now gets one from Emet when the first `turn()` opens, not inside `configure()`. Until then the global provider is OpenTelemetry's proxy: it has no `add_span_processor`, and a span started before the first `turn()` is not recorded. That first turn is still sent whole. If your code relied on the provider `configure()` used to create, such as `trace.get_tracer_provider().add_span_processor(...)` after it, set your own `TracerProvider` before `configure()`.
+
 ### Fixed
 
 - `configure()` called before the app sets its `TracerProvider` no longer takes the provider's place. It used to create one at once, so OpenTelemetry ignored the app's own and the app's other exporters received nothing. Emet now joins the provider the app has set by the first `turn()`, and creates one only when there is still none then.
