@@ -133,7 +133,10 @@
             "parts": [
               {
                 "id": "toolu_01A09q90qw90lq917835lq9",
-                "response": "[{\"type\": \"text\", \"text\": \"{\\\"spend\\\": 48210.55, \\\"currency\\\": \\\"USD\\\"}\"}]",
+                "response": {
+                  "currency": "USD",
+                  "spend": 48210.55
+                },
                 "type": "tool_call_response"
               }
             ],

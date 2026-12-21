@@ -86,6 +86,13 @@ BLOCK_KEYS = (
 )
 # Block keys whose value is the app's own JSON
 BLOCK_DATA = ("input",)
+# What a block of a tool result may carry. Any other key makes the row the app's own data
+RESULT_BLOCK_KEYS = {
+    "text": {"type", "text", "cache_control", "citations"},
+    "search_result": {"type", "source", "title", "content", "cache_control", "citations"},
+    "image": {"type", "source", "cache_control"},
+    "document": {"type", "source", "title", "context", "cache_control", "citations"},
+}
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -662,6 +669,10 @@ def _part(raw: dict[str, Any]) -> dict[str, Any]:
     # Pydantic AI names the outcome result; the convention, and Emet, read response
     if kind == "tool_call_response" and "response" not in part and "result" in part:
         part["response"] = part.pop("result")
+    if kind == "tool_call_response":
+        text = _blocks_text(part.get("response"))
+        if text is not None:
+            part["response"] = text
     for key in ("arguments", "response"):
         if key in part:
             part[key] = _object_or_string(part[key])
@@ -674,6 +685,33 @@ def _part(raw: dict[str, Any]) -> dict[str, Any]:
     if "id" in part and part["id"] is not None:
         part["id"] = str(part["id"])
     return part
+
+
+def _blocks_text(value: Any) -> str | None:
+    """A tool result recorded as a list of content blocks, as plain text. None when it is any other value."""
+    if isinstance(value, str) or not isinstance(value, Sequence) or not value:
+        return None
+    texts = [_block_text(block) for block in value]
+    return None if None in texts else "\n\n".join(t for t in texts if t is not None)
+
+
+def _block_text(block: Any) -> str | None:
+    """One content block as text, with a descriptor in place of a file. None when it is not a content block."""
+    if not isinstance(block, Mapping):
+        return None
+    kind = block.get("type")
+    if not isinstance(kind, str) or not block.keys() <= RESULT_BLOCK_KEYS.get(kind, {"type", "cache_control"}):
+        return None
+    if kind == "text":
+        return block["text"] if isinstance(block.get("text"), str) else None
+    if kind == "search_result":
+        body = _blocks_text(block.get("content"))
+        head = [block.get("title"), block.get("source")]
+        return None if body is None else "\n".join([*(h for h in head if isinstance(h, str) and h), body])
+    source = block.get("source")
+    if isinstance(source, Mapping) and isinstance(source.get("data"), str):
+        return media_descriptor(str(source.get("media_type") or kind), source["data"])
+    return f"[{kind} not sent]"
 
 
 def _finish_reason(attrs: Mapping[str, Any]) -> str | None:

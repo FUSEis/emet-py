@@ -99,7 +99,7 @@ def transport(replies: list[dict[str, Any] | str]) -> httpx2.Client:
 
 
 def vertex(provider: TracerProvider, replies: list[dict[str, Any] | str]) -> AnthropicVertex:
-    # Blu's client: Claude on Vertex AI, with message content recorded
+    # Claude on Vertex AI, with message content recorded
     return AnthropicVertex(
         access_token=FAKE_ACCESS,
         project_id="acme-analytics",
