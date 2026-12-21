@@ -86,12 +86,15 @@ BLOCK_KEYS = (
 )
 # Block keys whose value is the app's own JSON
 BLOCK_DATA = ("input",)
-# What a block of a tool result may carry. Any other key makes the row the app's own data
+# What a block of a tool result may carry. Any other type or key makes the row the app's own data
 RESULT_BLOCK_KEYS = {
     "text": {"type", "text", "cache_control", "citations"},
     "search_result": {"type", "source", "title", "content", "cache_control", "citations"},
     "image": {"type", "source", "cache_control"},
     "document": {"type", "source", "title", "context", "cache_control", "citations"},
+    "tool_reference": {"type", "tool_name", "cache_control"},
+    "browser_state": {"type", "tabs", "state_changes", "cache_control"},
+    "unknown": {"type"},
 }
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
@@ -700,7 +703,7 @@ def _block_text(block: Any) -> str | None:
     if not isinstance(block, Mapping):
         return None
     kind = block.get("type")
-    if not isinstance(kind, str) or not block.keys() <= RESULT_BLOCK_KEYS.get(kind, {"type", "cache_control"}):
+    if not isinstance(kind, str) or kind not in RESULT_BLOCK_KEYS or not block.keys() <= RESULT_BLOCK_KEYS[kind]:
         return None
     if kind == "text":
         return block["text"] if isinstance(block.get("text"), str) else None

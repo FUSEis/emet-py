@@ -508,6 +508,24 @@ def test_a_list_the_tool_returned_stays_the_apps_data() -> None:
     rows = tool_response([{"type": "text", "text": "x", "note": "Text"}], redaction)
     assert json.loads(rows) == [{"type": "text", "text": "x", "note": text}]
     assert json.loads(tool_response([{"type": "invoice", "amount": 5}])) == [{"type": "invoice", "amount": 5}]
+    for rows in ([{"type": "error"}], [{"type": "invoice"}, {"type": "refund", "cache_control": None}]):
+        assert json.loads(tool_response(rows)) == rows
+    assert json.loads(tool_response([{"type": "text", "text": "a"}, {"type": "error"}])) == [
+        {"type": "text", "text": "a"},
+        {"type": "error"},
+    ]
+
+
+def test_a_block_the_provider_records_by_type_alone_is_named_not_sent() -> None:
+    # The Anthropic SDK records every block but text and search results as its type alone
+    blocks = [{"type": "text", "text": "a"}, {"type": "tool_reference"}, {"type": "browser_state"}, {"type": "unknown"}]
+    assert tool_response(blocks).split("\n\n") == [
+        "a",
+        "[tool_reference not sent]",
+        "[browser_state not sent]",
+        "[unknown not sent]",
+    ]
+    assert tool_response([{"type": "tool_reference", "tool_name": "get_weather"}]) == "[tool_reference not sent]"
 
 
 def test_nested_tuples_are_masked_like_lists() -> None:
