@@ -73,6 +73,10 @@
         ],
         "system_instructions": [
           {
+            "content": "You answer spend questions.",
+            "type": "text"
+          },
+          {
             "content": "a2534f12707663fb2f7305ff80abebdf6ffc3ff8cc071c6e1c66022a86a42b49",
             "name": "sha256",
             "type": "prompt_hash"
@@ -159,6 +163,10 @@
           }
         ],
         "system_instructions": [
+          {
+            "content": "You answer spend questions.",
+            "type": "text"
+          },
           {
             "content": "a2534f12707663fb2f7305ff80abebdf6ffc3ff8cc071c6e1c66022a86a42b49",
             "name": "sha256",

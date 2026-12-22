@@ -160,7 +160,7 @@ def frame(envelope: dict[str, Any]) -> bytes:
                     key: [message_frame(m) for m in payload.get(key, [])]
                     for key in ("input_messages", "output_messages")
                 },
-                "system": payload.get("system_instructions"),
+                "system": [part_frame(p) for p in payload.get("system_instructions", [])],
                 "tools": [sorted(d) for d in payload.get("tool_definitions", [])],
                 "rows": [sorted(r) for key in ("documents", "records") for r in payload.get(key, [])],
             }
@@ -236,7 +236,8 @@ def test_a_loose_pattern_leaves_the_structure_and_the_answer() -> None:
     assert [m["finish_reason"] for m in models] == ["tool_use", "end_turn"]
     assert {m["provider"] for m in models} == {"gcp.vertex_ai"}
     assert [s["operation"] for s in envelope["spans"]][1:4] == ["chat", "execute_tool", "execute_tool"]
-    [hashed] = models[0]["payload"]["system_instructions"]
+    [prompt, hashed] = models[0]["payload"]["system_instructions"]
+    assert prompt == {"type": "text", "content": SYSTEM[0]["content"]}
     assert (hashed["type"], hashed["name"]) == ("prompt_hash", "sha256")
 
 
@@ -276,6 +277,16 @@ def test_no_rule_is_handed_a_structural_key_or_a_fixed_value(monkeypatch: pytest
     assert frame(envelope) == frame(spend_turn(None))
     assert final_answer(envelope)
     assert_backend_accepts(envelope)
+
+
+def test_the_prompt_text_is_masked_and_its_hash_is_of_the_original() -> None:
+    redaction = Redaction(terms={"content co": ["Content"]}, patterns={"hex": r"[0-9a-f]{64}"}, key=KEY)
+    envelope = spend_turn(redaction)
+    expected = hashlib.sha256(SYSTEM[0]["content"].encode()).hexdigest()
+    for entry in (s for s in envelope["spans"] if s["kind"] == "model"):
+        [prompt, hashed] = entry["payload"]["system_instructions"]
+        assert prompt["content"] == SYSTEM[0]["content"].replace("Content", str(redaction.placeholder("Content")))
+        assert hashed == {"type": "prompt_hash", "name": "sha256", "content": expected}
 
 
 def test_counts_cover_the_apps_values_only() -> None:

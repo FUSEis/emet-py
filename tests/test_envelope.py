@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
 
@@ -78,13 +79,13 @@ def test_secrets_are_redacted_and_counted() -> None:
     assert envelope["spans"][0]["attributes"]["emet.redactions"] >= 2
 
 
-def test_the_system_prompt_travels_as_a_hash() -> None:
+def test_the_system_prompt_travels_as_masked_text_and_a_hash() -> None:
     envelope = tool_turn()
     model = next(s for s in envelope["spans"] if s["kind"] == "model")
-    assert "You answer spend questions." not in json.dumps(envelope)
-    assert "Be brief." not in json.dumps(envelope)
-    [part] = model["payload"]["system_instructions"]
-    assert (part["type"], part["name"], len(part["content"])) == ("prompt_hash", "sha256", 64)
+    text, digest = model["payload"]["system_instructions"]
+    assert text == {"type": "text", "content": "You answer spend questions.\n\nBe brief."}
+    assert digest["content"] == hashlib.sha256(text["content"].encode()).hexdigest()
+    assert (digest["type"], digest["name"]) == ("prompt_hash", "sha256")
     assert all(m["role"] != "system" for m in model["payload"]["input_messages"])
 
 
@@ -385,11 +386,74 @@ def test_a_status_description_never_carries_a_traceback() -> None:
     assert envelope["spans"][1]["error_message"] == "boom"
 
 
-def test_plain_text_system_instructions_are_hashed() -> None:
+def test_plain_text_system_instructions_are_sent_with_their_hash() -> None:
     envelope = build_envelope(turn_of(span(1, None, "chat", op("chat", **{"gen_ai.system_instructions": "Be brief."}))))
     assert envelope is not None
-    assert envelope["spans"][1]["payload"]["system_instructions"][0]["type"] == "prompt_hash"
-    assert "Be brief." not in json.dumps(envelope)
+    parts = envelope["spans"][1]["payload"]["system_instructions"]
+    assert [p["type"] for p in parts] == ["text", "prompt_hash"]
+    assert parts[0]["content"] == "Be brief."
+
+
+def test_the_system_prompt_text_is_masked_and_the_hash_is_of_the_original() -> None:
+    prompt = "Serve Acme Corp, account AC-4471. Mail ops@acme.example."
+    attrs = op("chat", **{"gen_ai.system_instructions": prompt})
+    patterns = {"account": r"AC-\d+", "hex": r"[0-9a-f]{64}"}
+    redaction = Redaction(terms={"Client_A": ["Acme Corp"]}, patterns=patterns, key="k" * 32, pii=["email"])
+    envelope = build_envelope(turn_of(span(1, None, "chat", attrs)), (), redaction)
+    assert envelope is not None
+    text, digest = envelope["spans"][1]["payload"]["system_instructions"]
+    client = redaction.placeholder("Acme Corp")
+    assert text == {"type": "text", "content": f"Serve {client}, account [REDACTED:account]. Mail [REDACTED:email]."}
+    assert digest == {"type": "prompt_hash", "name": "sha256", "content": hashlib.sha256(prompt.encode()).hexdigest()}
+    counts = envelope["spans"][0]["attributes"]["emet.masking"]["counts"]
+    assert counts == {"account": 1, "email": 1, "term": 1}
+
+
+def test_masking_rules_never_touch_the_prompt_digest_or_part_keys() -> None:
+    attrs = op("chat", **{"gen_ai.system_instructions": "Be brief."})
+    redaction = Redaction(patterns={"Num": r"\d{4,}"}, terms={"X": ["sha256", "text"]}, key="k" * 32)
+    envelope = build_envelope(turn_of(span(1, None, "chat", attrs)), (), redaction)
+    assert envelope is not None
+    text, digest = envelope["spans"][1]["payload"]["system_instructions"]
+    assert text == {"type": "text", "content": "Be brief."}
+    assert digest == {"type": "prompt_hash", "name": "sha256", "content": hashlib.sha256(b"Be brief.").hexdigest()}
+
+
+def test_hiding_the_system_prompt_sends_only_its_hash() -> None:
+    attrs = op("chat", **{"gen_ai.system_instructions": "Serve Acme Corp."})
+    envelope = build_envelope(turn_of(span(1, None, "chat", attrs)), (), Redaction(hide=["system_prompt"]))
+    assert envelope is not None
+    assert envelope["spans"][1]["payload"]["system_instructions"] == [
+        {"type": "prompt_hash", "name": "sha256", "content": hashlib.sha256(b"Serve Acme Corp.").hexdigest()}
+    ]
+    assert "Acme Corp" not in json.dumps(envelope)
+    assert envelope["spans"][0]["attributes"]["emet.masking"]["counts"] == {"hidden:system_prompt": 1}
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"gen_ai.system_instructions": "[]"},
+        {"gen_ai.system_instructions": json.dumps([{"type": "text", "content": ""}])},
+        {"gen_ai.system_instructions": "Be brief.", "anthropic.content.truncated": True},
+        {
+            "gen_ai.system_instructions": json.dumps([{"type": "text", "content": "Be"}]),
+            "anthropic.content.truncated": True,
+        },
+    ],
+)
+def test_no_system_prompt_part_without_a_whole_prompt(extra: dict[str, Any]) -> None:
+    envelope = build_envelope(turn_of(span(1, None, "chat", op("chat", **extra))))
+    assert envelope is not None
+    assert "system_instructions" not in envelope["spans"][1].get("payload", {})
+
+
+def test_a_complete_prompt_is_sent_when_the_content_is_not_truncated() -> None:
+    attrs = op("chat", **{"gen_ai.system_instructions": "Be brief.", "anthropic.content.truncated": False})
+    envelope = build_envelope(turn_of(span(1, None, "chat", attrs)))
+    assert envelope is not None
+    assert len(envelope["spans"][1]["payload"]["system_instructions"]) == 2
 
 
 def test_a_turn_the_processor_gave_up_keeps_its_reason() -> None:
@@ -544,4 +608,6 @@ def test_structured_message_values_read_like_json_strings() -> None:
     assert nested["spans"] == flat["spans"]
     model = next(s for s in nested["spans"] if s["kind"] == "model")
     assert model["is_final_output"] is True
-    assert model["payload"]["system_instructions"][0]["type"] == "prompt_hash"
+    [prompt, hashed] = model["payload"]["system_instructions"]
+    assert prompt == {"type": "text", "content": "Be brief."}
+    assert hashed["type"] == "prompt_hash"

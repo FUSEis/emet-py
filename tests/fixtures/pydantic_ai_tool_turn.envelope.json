@@ -98,6 +98,10 @@
         ],
         "system_instructions": [
           {
+            "content": "You answer spend questions.\n\nBe brief.",
+            "type": "text"
+          },
+          {
             "content": "e1acc691e559cad8cd24b8754e31039f949e473e022e6e3e0726166e335f5d76",
             "name": "sha256",
             "type": "prompt_hash"
@@ -374,6 +378,10 @@
           }
         ],
         "system_instructions": [
+          {
+            "content": "You answer spend questions.\n\nBe brief.",
+            "type": "text"
+          },
           {
             "content": "e1acc691e559cad8cd24b8754e31039f949e473e022e6e3e0726166e335f5d76",
             "name": "sha256",
