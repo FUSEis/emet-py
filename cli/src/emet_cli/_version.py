@@ -1,3 +1,3 @@
 """The CLI's version, kept apart so every module can import it."""
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"

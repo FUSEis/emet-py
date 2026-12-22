@@ -18,7 +18,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 # The CLI reuses the SDK's endpoint rules, key variable and delivery result, so it pins the SDK released with it
-dependencies = ["emet-sdk==0.2.0"]
+dependencies = ["emet-sdk==0.3.0"]
 
 [project.scripts]
 emet-cli = "emet_cli._main:main"

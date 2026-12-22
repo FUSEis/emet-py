@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
 ### Added
 
 - `configure(tracer_provider=...)` adds Emet to the `TracerProvider` you pass, for an app that keeps its provider out of the global slot and hands it to each library, such as `open_telemetry={"tracer_provider": provider}` on the Anthropic client. `tool_call()` records on that provider too, and the global one is left alone. Without the argument nothing changes.
@@ -134,7 +136,8 @@ The first release.
 - `flush()` waits for finished turns to be sent, and runs for up to 5 seconds at exit.
 - Secrets are redacted from every string, the Emet key included, the system prompt is sent as a SHA-256 hash, inline files and images are replaced by their type, size and digest, and a failed call sends its error message without the stack trace.
 
-[Unreleased]: https://github.com/FUSEis/emet-py/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/FUSEis/emet-py/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/FUSEis/emet-py/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/FUSEis/emet-py/compare/v0.1.4...v0.2.0
 [0.1.4]: https://github.com/FUSEis/emet-py/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/FUSEis/emet-py/compare/v0.1.2...v0.1.3
