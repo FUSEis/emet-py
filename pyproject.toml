@@ -52,7 +52,7 @@ emet-cli = { workspace = true }
 [dependency-groups]
 dev = [
     # Records the Anthropic fixtures and runs the single-pipeline app; the fixture tests read them without it
-    "anthropic==2.22.0",
+    "anthropic==2.23.0",
     "emet-cli",
     # The price table Emet prices with; a test checks the provider rule against it
     "genai-prices==0.1.13",
@@ -67,7 +67,7 @@ dev = [
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
     "pytest-cov==7.1.0",
-    "ruff==0.17.7",
+    "ruff==0.17.8",
 ]
 
 [tool.pytest.ini_options]
